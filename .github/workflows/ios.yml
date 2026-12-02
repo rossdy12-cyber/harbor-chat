@@ -14,7 +14,7 @@ env:
 
 jobs:
   ipa:
-    runs-on: macos-14
+    runs-on: macos-latest
     env:
       STORE_URL: ${{ secrets.STARK_STORE_UPLOAD_URL }}
     steps:
