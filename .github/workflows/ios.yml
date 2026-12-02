@@ -1,4 +1,8 @@
-name: build + publish Harbor
+name: build + publish to Stark Store
+
+# House pattern, copied from kith/lumen/etc in SonyAmpPreamp: build UNSIGNED on the runner,
+# POST the ipa to the TrueNAS receiver, which does the 365-day concrete signing and adds it
+# to the catalogue. One secret: SIDESTORE_UPLOAD_TOKEN.
 
 on:
   push:
@@ -7,147 +11,93 @@ on:
   workflow_dispatch:
 
 env:
-  SCHEME: HarborChat
+  APP_NAME: Harbor
   BUNDLE_ID: com.harbor.chat
-  EXPORT_METHOD: ad-hoc          # app-store if you ever route this through TestFlight
-  KEYCHAIN: harbor.keychain-db
+  VERSION: "1.0.0"
+  STORE_URL: https://navidrome.nas-server.co.uk
 
 jobs:
-  ipa:
-    runs-on: macos-latest
-    env:
-      STORE_URL: ${{ secrets.STARK_STORE_UPLOAD_URL }}
+  build:
+    runs-on: macos-15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
-      - name: tools
+      - name: Xcode version
+        run: xcodebuild -version
+
+      - name: Install XcodeGen
         run: brew install xcodegen
 
-      # ---------------------------------------------------------------- signing
-      - name: resolve signing
-        env:
-          CERT_P12: ${{ secrets.IOS_CERT_P12_BASE64 }}
-          CERT_PASSWORD: ${{ secrets.IOS_CERT_PASSWORD }}
-          PROFILE: ${{ secrets.IOS_PROFILE_BASE64 }}
-          TEAM_ID: ${{ secrets.IOS_TEAM_ID }}
-          PROFILE_NAME: ${{ secrets.IOS_PROFILE_NAME }}
-        run: |
-          if [ -z "$CERT_P12" ] || [ -z "$PROFILE" ]; then
-            echo "no signing secrets - the ipa will be unsigned"
-            echo "SIGN_ARGS=CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=\"\"" >> $GITHUB_ENV
-            echo "SIGNED=false" >> $GITHUB_ENV
-            exit 0
-          fi
-
-          echo "$CERT_P12" | base64 --decode > $RUNNER_TEMP/cert.p12
-          security create-keychain -p actions "$KEYCHAIN"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN"
-          security unlock-keychain -p actions "$KEYCHAIN"
-          security import $RUNNER_TEMP/cert.p12 -k "$KEYCHAIN" -P "$CERT_PASSWORD" \
-            -T /usr/bin/codesign -T /usr/bin/security
-          security set-key-partition-list -S apple-tool:,apple: -s -k actions "$KEYCHAIN" > /dev/null
-          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
-
-          mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
-          echo "$PROFILE" | base64 --decode > $RUNNER_TEMP/profile.mobileprovision
-          cp $RUNNER_TEMP/profile.mobileprovision \
-             ~/Library/MobileDevice/Provisioning\ Profiles/$(uuidgen).mobileprovision
-
-          echo "SIGN_ARGS=DEVELOPMENT_TEAM=$TEAM_ID CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=\"Apple Distribution\" PROVISIONING_PROFILE_SPECIFIER=\"$PROFILE_NAME\"" >> $GITHUB_ENV
-          echo "SIGNED=true" >> $GITHUB_ENV
-          echo "signed for team $TEAM_ID, profile $PROFILE_NAME"
-
-      # ------------------------------------------------------------------ build
-      - name: generate project
-        working-directory: ios
-        run: xcodegen generate
-
-      - name: archive
+      - name: Build the app (unsigned - the store signs it)
+        id: build
         working-directory: ios
         run: |
-          eval xcodebuild -project HarborChat.xcodeproj -scheme $SCHEME \
-            -sdk iphoneos -configuration Release \
+          set -o pipefail
+          xcodegen generate
+          xcodebuild \
+            -project HarborChat.xcodeproj -scheme HarborChat \
+            -configuration Release -sdk iphoneos \
             -archivePath build/HarborChat.xcarchive \
-            $SIGN_ARGS archive
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            archive 2>&1 | tee /tmp/harbor_build.log
 
-      - name: export ipa
+      - name: Package Payload/HarborChat.app into HarborChat.ipa
         working-directory: ios
-        env:
-          TEAM_ID: ${{ secrets.IOS_TEAM_ID }}
-          PROFILE_NAME: ${{ secrets.IOS_PROFILE_NAME }}
         run: |
-          if [ "$SIGNED" = "true" ]; then
-            sed -e "s/__METHOD__/$EXPORT_METHOD/" \
-                -e "s/__TEAM_ID__/$TEAM_ID/" \
-                -e "s/__PROFILE_NAME__/$PROFILE_NAME/" \
-                ExportOptions.plist > build/ExportOptions.plist
-            xcodebuild -exportArchive -archivePath build/HarborChat.xcarchive \
-              -exportPath build/export -exportOptionsPlist build/ExportOptions.plist
-            cp build/export/HarborChat.ipa HarborChat.ipa
-          else
-            mkdir -p Payload
-            cp -R build/HarborChat.xcarchive/Products/Applications/HarborChat.app Payload/
-            zip -qry HarborChat.ipa Payload
-          fi
-          shasum -a 256 HarborChat.ipa | tee HarborChat.ipa.sha256
-          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" \
-            build/HarborChat.xcarchive/Products/Applications/HarborChat.app/Info.plist
+          mkdir -p out/Payload
+          cp -R build/HarborChat.xcarchive/Products/Applications/HarborChat.app out/Payload/
+          ( cd out && zip -qry HarborChat.ipa Payload )
+          ls -lh out/HarborChat.ipa
+          shasum -a 256 out/HarborChat.ipa | tee out/HarborChat.ipa.sha256
 
-      # --------------------------------------------------------------- publish
-      - name: render manifest + install page
-        working-directory: ios
-        env:
-          BASE: https://github.com/${{ github.repository }}/releases/latest/download
-        run: |
-          python3 - <<'PY'
-          import os, pathlib
-          base = os.environ["BASE"]
-          store = pathlib.Path("store")
-          (store / "manifest.plist").write_text(
-              (store / "manifest.plist.template").read_text()
-              .replace("__IPA_URL__", base + "/HarborChat.ipa")
-              .replace("__MANIFEST_ICON__", base + "/icon.png"))
-          (store / "install.html").write_text(
-              (store / "install.html.template").read_text()
-              .replace("__MANIFEST_URL__", base + "/manifest.plist"))
-          print("manifest ->", base + "/manifest.plist")
-          PY
-
-      - uses: actions/upload-artifact@v4
+      - name: Upload the .ipa
+        uses: actions/upload-artifact@v4
         with:
           name: HarborChat-ipa
           path: |
-            ios/HarborChat.ipa
-            ios/HarborChat.ipa.sha256
-            ios/store/install.html
+            ios/out/HarborChat.ipa
+            ios/out/HarborChat.ipa.sha256
+          retention-days: 30
 
-      - name: release
+      # ---- publish: the receiver signs (365-day concrete) and catalogues it --------
+      - name: Publish to Stark Store
+        if: env.TOKEN != ''
+        working-directory: ios
+        env:
+          TOKEN: ${{ secrets.SIDESTORE_UPLOAD_TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then echo "SIDESTORE_UPLOAD_TOKEN not set - skipping publish"; exit 0; fi
+          NOTES=$(python3 -c "import urllib.parse;print(urllib.parse.quote('Every DeepAI Code chat, live, in your pocket'))")
+          curl -fsSL -X POST \
+            -H "X-Upload-Token: $TOKEN" \
+            -H "Content-Type: application/octet-stream" \
+            --data-binary @out/HarborChat.ipa \
+            "$STORE_URL/sidestore-api/upload?bundleId=${BUNDLE_ID}&version=${VERSION}&name=${APP_NAME}&notes=${NOTES}" \
+            | tee out/publish.json
+          echo
+          curl -fsSL "$STORE_URL/sidestore-api/verify-ipa?bundleId=${BUNDLE_ID}" || true
+
+      - name: Upload build log tail (so a failed build is diagnosable from the store side)
+        if: always()
+        env:
+          TOKEN: ${{ secrets.SIDESTORE_UPLOAD_TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then exit 0; fi
+          grep -E "error:|warning:|BUILD FAILED|ARCHIVE|\*\*" /tmp/harbor_build.log 2>/dev/null | tail -n 120 > /tmp/harbor_tail.log || true
+          tail -n 60 /tmp/harbor_build.log >> /tmp/harbor_tail.log 2>/dev/null || true
+          curl -fsSL -X POST -H "X-Upload-Token: $TOKEN" --data-binary @/tmp/harbor_tail.log \
+            "$STORE_URL/sidestore-api/upload?buildLog=1" || true
+
+      - name: Release (tag pushes and manual runs only)
         if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('build-{0}', github.run_number) }}
-          name: Harbor build ${{ github.run_number }}
+          name: Harbor ${{ github.run_number }}
           body: |
-            Harbor ipa for the Stark Store. Install from `install.html`.
-            See `HarborChat.ipa.sha256` for the checksum.
+            Unsigned ipa — the Stark Store signs it on upload.
+            Install from https://navidrome.nas-server.co.uk/sidestore-api/store/<your-key>
           files: |
-            ios/HarborChat.ipa
-            ios/HarborChat.ipa.sha256
-            ios/store/manifest.plist
-            ios/store/install.html
-            ios/store/icon.png
-
-      - name: upload to stark store
-        if: env.STORE_URL != ''
-        env:
-          URL: ${{ env.STORE_URL }}
-          TOKEN: ${{ secrets.STARK_STORE_TOKEN }}
-        run: |
-          for f in ios/HarborChat.ipa ios/store/manifest.plist ios/store/install.html ios/store/icon.png; do
-            echo "-> $(basename "$f")"
-            curl -sS --fail -X PUT \
-              -H "Authorization: Bearer $TOKEN" \
-              -H "Content-Type: application/octet-stream" \
-              --data-binary "@$f" "$URL/$(basename "$f")"
-          done
-          echo "store: $URL"
+            ios/out/HarborChat.ipa
+            ios/out/HarborChat.ipa.sha256
