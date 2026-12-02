@@ -89,15 +89,17 @@ jobs:
           curl -fsSL -X POST -H "X-Upload-Token: $TOKEN" --data-binary @/tmp/harbor_tail.log \
             "$STORE_URL/sidestore-api/upload?buildLog=1" || true
 
-      - name: Release (tag pushes and manual runs only)
-        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+      # The store watches <app>-ipa-latest releases and signs what it finds, so this runs on
+      # every build and the tag is reused (softprops updates the existing release).
+      - name: Publish latest ipa release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('build-{0}', github.run_number) }}
-          name: Harbor ${{ github.run_number }}
+          tag_name: harbor-ipa-latest
+          name: Harbor — latest ipa
+          make_latest: true
           body: |
-            Unsigned ipa — the Stark Store signs it on upload.
-            Install from https://navidrome.nas-server.co.uk/sidestore-api/store/<your-key>
+            Unsigned ipa, rebuilt on every push to `main`.
+            The Stark Store signs it server-side (365-day concrete) and catalogues it.
           files: |
             ios/out/HarborChat.ipa
             ios/out/HarborChat.ipa.sha256
