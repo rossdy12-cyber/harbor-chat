@@ -15,6 +15,8 @@ env:
 jobs:
   ipa:
     runs-on: macos-14
+    env:
+      STORE_URL: ${{ secrets.STARK_STORE_UPLOAD_URL }}
     steps:
       - uses: actions/checkout@v4
 
@@ -136,9 +138,9 @@ jobs:
             ios/store/icon.png
 
       - name: upload to stark store
-        if: ${{ secrets.STARK_STORE_UPLOAD_URL != '' }}
+        if: env.STORE_URL != ''
         env:
-          URL: ${{ secrets.STARK_STORE_UPLOAD_URL }}
+          URL: ${{ env.STORE_URL }}
           TOKEN: ${{ secrets.STARK_STORE_TOKEN }}
         run: |
           for f in ios/HarborChat.ipa ios/store/manifest.plist ios/store/install.html ios/store/icon.png; do
