@@ -33,7 +33,7 @@ struct ChatView: View {
                 }
                 .padding(.horizontal, 12)
             }
-            .onChange(of: store.events.last?.seq) { _, _ in
+            .onChange(of: store.events.last?.seq) { _ in
                 withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo("bottom", anchor: .bottom) }
             }
         }
