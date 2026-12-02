@@ -10,10 +10,14 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true      # macOS runners queue for ages; don't pile builds up
+
 env:
   APP_NAME: Harbor
   BUNDLE_ID: com.harbor.chat
-  VERSION: "1.0.0"
+  VERSION: 1.0.${{ github.run_number }}
   STORE_URL: https://navidrome.nas-server.co.uk
 
 jobs:
