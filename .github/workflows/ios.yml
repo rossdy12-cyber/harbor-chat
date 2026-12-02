@@ -151,8 +151,3 @@ jobs:
               --data-binary "@$f" "$URL/$(basename "$f")"
           done
           echo "store: $URL"
-
-  smoke:
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo "linux runner reached; macos probably has its own problem" && uname -a
