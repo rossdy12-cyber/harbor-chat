@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1">
+<meta name="theme-color" content="#0a0505">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>Harbor Chat</title>
+<style>
+  :root{--bg:#0a0505;--panel:#140a0a;--line:#331717;--ink:#f0dcd8;--dim:#a08080;
+        --red:#d7263d;--red2:#8b0000;--ok:#3ddc84;--warn:#ffc65c;--err:#ff5c5c}
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);
+    font:13px/1.45 ui-monospace,"SF Mono",Menlo,monospace;overscroll-behavior:none}
+  body{display:flex;flex-direction:column;padding-top:env(safe-area-inset-top)}
+  header{display:flex;align-items:center;gap:8px;padding:8px 10px;background:var(--panel);
+    border-bottom:1px solid var(--line);position:sticky;top:0;z-index:5}
+  header h1{font-size:13px;margin:0;font-weight:600;letter-spacing:.08em;color:var(--red);flex:1;
+    white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .pill{font-size:10px;padding:2px 7px;border-radius:99px;border:1px solid var(--line);color:var(--dim)}
+  .pill.live{color:#000;background:var(--ok);border-color:var(--ok)}
+  .pill.err{color:#000;background:var(--err);border-color:var(--err)}
+  button{font:inherit;background:transparent;color:var(--ink);border:1px solid var(--line);
+    border-radius:8px;padding:6px 10px}
+  button:active{background:var(--line)}
+  main{flex:1;display:flex;min-height:0}
+  #side{width:min(78vw,300px);border-right:1px solid var(--line);overflow:auto;
+    background:var(--panel);flex:0 0 auto}
+  #side.hidden{display:none}
+  .thr{padding:9px 10px;border-bottom:1px solid var(--line);cursor:pointer}
+  .thr.on{background:#20100f;border-left:3px solid var(--red)}
+  .thr .t{color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .thr .m{color:var(--dim);font-size:10.5px;margin-top:2px;display:flex;gap:8px}
+  #log{flex:1;overflow:auto;padding:8px 10px 96px;scroll-behavior:smooth}
+  .ev{border-bottom:1px solid #1c0f0f;padding:4px 0}
+  .ev .h{display:flex;gap:6px;align-items:baseline;color:var(--dim);font-size:10.5px}
+  .ev .ty{color:#c98b8b}
+  .ev .tx{white-space:pre-wrap;word-break:break-word;margin-top:2px}
+  .ev.msg .tx{color:var(--ink)}
+  .ev.user .tx{color:#ffd9a0}
+  .ev.err .tx{color:var(--err)}
+  .ev.tool .tx{color:#9fd4ff}
+  .ev details summary{cursor:pointer;color:#7a5c5c;font-size:10.5px;margin-top:2px}
+  .ev pre{margin:4px 0 0;padding:6px;background:#120808;border-radius:6px;overflow:auto;
+    font-size:10.5px;color:#b99}
+  footer{position:fixed;left:0;right:0;bottom:0;padding:8px 10px calc(8px + env(safe-area-inset-bottom));
+    background:var(--panel);border-top:1px solid var(--line);display:flex;gap:6px;align-items:flex-end}
+  footer textarea{flex:1;resize:none;height:38px;background:#0f0707;color:var(--ink);
+    border:1px solid var(--line);border-radius:8px;padding:8px;font:inherit}
+  #jump{color:var(--red);font-size:10.5px;padding:2px 0 6px;display:none}
+  #banner{display:none;background:#2a0d0d;color:#ffb3b3;border-bottom:1px solid #4a1313;
+    padding:6px 10px;font-size:11px}
+</style>
+</head>
+<body>
+<header>
+  <button id="menu" aria-label="threads">☰</button>
+  <h1 id="title">Harbor Chat</h1>
+  <span class="pill" id="state">…</span>
+  <button id="kinds">log: msg</button>
+  <button id="compact">compact</button>
+</header>
+<div id="banner"></div>
+<main>
+  <div id="side"><div id="threads"></div></div>
+  <div id="log"><div id="jump">↓ jump to latest</div></div>
+</main>
+<footer>
+  <textarea id="text" placeholder="message…" rows="1"></textarea>
+  <button id="send">send</button>
+</footer>
+
+<script>
+const $ = s => document.querySelector(s);
+let thread = localStorage.getItem("hc.thread") || null;
+let seen = Number(localStorage.getItem("hc.seen." + thread) || 0);
+let timer = null, pinned = true, failures = 0;
+let kinds = localStorage.getItem("hc.kinds") || "msg";
+
+const fmt = t => new Date(t).toLocaleTimeString([], {hour:"2-digit", minute:"2-digit", second:"2-digit"});
+
+function setState(txt, cls=""){ const s=$("#state"); s.textContent=txt; s.className="pill " + cls; }
+
+async function getJSON(u){ const r = await fetch(u, {cache:"no-store"}); if(!r.ok) throw new Error(r.status); return r.json(); }
+async function postJSON(u, b){ const r = await fetch(u, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(b)}); return r.json(); }
+
+async function loadThreads(){
+  try{
+    const d = await getJSON("/api/threads");
+    const box = $("#threads"); box.innerHTML = "";
+    d.threads.forEach(t => {
+      const el = document.createElement("div");
+      el.className = "thr" + (t.id === thread ? " on" : "");
+      el.innerHTML = `<div class="t">${escapeHtml(t.title)}</div>
+        <div class="m"><span>${t.events} ev</span><span>${t.lastAt ? fmt(t.lastAt) : ""}</span>
+        <span>${t.lastRole || ""}</span></div>`;
+      el.onclick = () => { thread = t.id; localStorage.setItem("hc.thread", thread);
+        seen = Number(localStorage.getItem("hc.seen." + thread) || 0);
+        $("#title").textContent = t.title; render([]); $("#log").innerHTML = "";
+        $("#side").classList.add("hidden"); poll(); };
+      box.appendChild(el);
+    });
+    if(!thread && d.threads[0]){ thread = d.threads[0].id; localStorage.setItem("hc.thread", thread); }
+    const cur = d.threads.find(t => t.id === thread);
+    if(cur) $("#title").textContent = cur.title;
+    setState("live", "live"); failures = 0; $("#banner").style.display = "none";
+  }catch(e){
+    failures++; setState("offline", "err");
+    $("#banner").style.display = "block";
+    $("#banner").textContent = `bridge unreachable (${e.message}) — showing cached log; retrying`;
+  }
+}
+
+function escapeHtml(s){ return (s||"").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
+
+function classify(type, p){
+  if(p && p.role === "user") return "user";
+  if(/error|fail/i.test(type) || (p && p.error)) return "err";
+  if(/tool|command|bash|shell|patch|write|read/i.test(type)) return "tool";
+  return "msg";
+}
+
+function render(evs){
+  const log = $("#log");
+  for(const e of evs){
+    const p = e.payload || {};
+    const text = p.text || p.message || p.summary || p.title || "";
+    const div = document.createElement("div");
+    div.className = "ev " + classify(e.type, p);
+    const body = text ? `<div class="tx">${escapeHtml(String(text))}</div>` : "";
+    const rest = Object.keys(p).filter(k => !["text","message","summary","title","role","streaming"].includes(k));
+    const detail = rest.length && !text
+      ? `<details><summary>${escapeHtml(e.type)}</summary><pre>${escapeHtml(JSON.stringify(p,null,1))}</pre></details>`
+      : "";
+    div.innerHTML = `<div class="h"><span>${fmt(e.at)}</span><span class="ty">${escapeHtml(e.type)}</span>
+      ${p.streaming ? '<span style="color:var(--warn)">streaming…</span>' : ""}</div>${body}${detail}`;
+    log.appendChild(div);
+    if(e.seq > seen){ seen = e.seq; localStorage.setItem("hc.seen." + thread, seen); }
+  }
+  if(pinned) requestAnimationFrame(() => log.scrollTop = log.scrollHeight);
+}
+
+async function poll(){
+  clearTimeout(timer);
+  if(!thread){ timer = setTimeout(poll, 2500); await loadThreads(); return; }
+  try{
+    const d = await getJSON(`/api/threads/${thread}/events?after=${seen}&kinds=${kinds}`);
+    if(d.events.length) render(d.events);
+    setState(d.events.length ? "live" : "idle", "live");
+    failures = 0;
+  }catch(e){
+    failures++; setState("offline", "err");
+  }
+  timer = setTimeout(poll, failures ? 6000 : 1500);
+}
+
+$("#log").addEventListener("scroll", () => {
+  const l = $("#log"); pinned = l.scrollHeight - l.scrollTop - l.clientHeight < 60;
+  $("#jump").style.display = pinned ? "none" : "block";
+});
+$("#jump").onclick = () => { pinned = true; $("#log").scrollTop = $("#log").scrollHeight; };
+$("#menu").onclick = () => { $("#side").classList.toggle("hidden"); loadThreads(); };
+$("#send").onclick = async () => {
+  const t = $("#text").value.trim(); if(!t || !thread) return;
+  $("#text").value = ""; setState("sending…");
+  const r = await postJSON("/api/send", {thread, text:t});
+  if(!r.ok){ setState("send failed", "err"); $("#banner").style.display="block";
+    $("#banner").textContent = "send failed: " + JSON.stringify(r.errors || r); }
+  await poll();
+};
+$("#compact").onclick = async () => {
+  if(!thread) return; setState("compacting…", "warn");
+  const r = await postJSON("/api/compact", {thread});
+  if(!r.ok){ setState("compact failed", "err"); }
+  await poll();
+};
+$("#kinds").textContent = "log: " + kinds;
+$("#kinds").onclick = () => {
+  kinds = kinds === "msg" ? "all" : "msg";
+  localStorage.setItem("hc.kinds", kinds);
+  $("#kinds").textContent = "log: " + kinds;
+  seen = 0; $("#log").innerHTML = ""; poll();
+};
+if(window.innerWidth > 700) $("#side").classList.remove("hidden");
+loadThreads().then(poll);
+setInterval(() => { if(document.visibilityState === "visible") loadThreads(); }, 15000);
+document.addEventListener("visibilitychange", () => { if(document.visibilityState === "visible") poll(); });
+</script>
+</body>
+</html>

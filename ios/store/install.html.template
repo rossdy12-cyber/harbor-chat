@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Install Harbor</title>
+<style>
+  :root{--bg:#0a0505;--red:#d7263d;--ox:#8b0000;--ink:#f0dcd8;--dim:#a08080}
+  body{margin:0;min-height:100vh;background:radial-gradient(circle at 20% 0%,#2a0808,var(--bg) 60%);
+       color:var(--ink);font:16px/1.6 ui-serif,Georgia,serif;display:flex;align-items:center;justify-content:center}
+  .card{max-width:360px;padding:28px 24px;text-align:center}
+  h1{font-size:26px;margin:0 0 4px;letter-spacing:.06em;color:var(--red)}
+  p{color:var(--dim);font-size:14px;margin:0 0 22px}
+  a.install{display:block;padding:14px;border-radius:12px;background:var(--ox);color:var(--ink);
+            text-decoration:none;font:600 16px ui-monospace,monospace;letter-spacing:.04em;
+            border:1px solid #5a0d0d;box-shadow:0 0 24px #8b000066}
+  a.install:active{background:var(--red);color:#000}
+  small{display:block;margin-top:18px;color:#6a4a4a;font:11px ui-monospace,monospace}
+</style></head>
+<body><div class="card">
+  <h1>HARBOR</h1>
+  <p>every chat, live, in your pocket</p>
+  <a class="install" href="itms-services://?action=download-manifest&url=__MANIFEST_URL__">Install Harbor</a>
+  <small>open in Safari · signed for the Stark Store</small>
+</div></body></html>

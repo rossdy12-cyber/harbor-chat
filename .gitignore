@@ -1,0 +1,4 @@
+ios/build/
+*.ipa
+*.xcarchive
+__pycache__/
