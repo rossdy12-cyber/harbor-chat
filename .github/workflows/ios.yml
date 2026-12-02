@@ -19,6 +19,9 @@ env:
 jobs:
   build:
     runs-on: macos-15
+    permissions:
+      contents: write        # the release step needs to create the ipa tag
+
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
