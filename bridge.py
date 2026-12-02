@@ -77,6 +77,45 @@ def base_url() -> str:
     host, port = upstream()
     return f"http://{host}:{port}"
 
+CONFIG = os.path.join(HERE, "harbor-chat.json")
+_remote_cache = {}
+
+
+def sources():
+    """Local bridge plus any other machines running this bridge (see harbor-chat.json)."""
+    cfg = {"sources": []}
+    try:
+        cfg = json.load(open(CONFIG))
+    except Exception:
+        pass
+    out = [{"id": "local", "name": cfg.get("name") or socket.gethostname(), "url": None}]
+    for src in cfg.get("sources", []):
+        if src.get("url"):
+            out.append({"id": src["id"], "name": src.get("name", src["id"]), "url": src["url"].rstrip("/")})
+    return out
+
+
+def split_ns(ns_id: str):
+    if ":" in ns_id:
+        src, _, tid = ns_id.partition(":")
+        return src, tid
+    return "local", ns_id
+
+
+def remote_json(src, path, timeout=2.5):
+    """GET a sibling bridge. Cached briefly so a phone poll doesn't hammer the tailnet."""
+    key = (src["id"], path)
+    hit = _remote_cache.get(key)
+    if hit and time.time() - hit[0] < 8:
+        return hit[1]
+    try:
+        with urllib.request.urlopen(src["url"] + path, timeout=timeout) as r:
+            data = json.loads(r.read())
+    except Exception:
+        data = None
+    _remote_cache[key] = (time.time(), data)
+    return data
+
 
 def iso(d: dt.datetime) -> str:
     return d.strftime("%Y-%m-%dT%H:%M:%S.") + f"{d.microsecond // 1000:03d}Z"
@@ -119,9 +158,29 @@ def threads(force: bool = False):
             out.append({"id": r["stream_id"], "events": r["events"], "lastAt": r["last_at"],
                         "firstAt": r["first_at"], "title": (t or r["stream_id"])[:70],
                         "preview": (pre or "")[:110], "lastRole": pre_role or role})
+    for t in out:
+        t["id"] = "local:" + t["id"]
+        t["source"] = "local"
+        t["sourceName"] = sources()[0]["name"]
+
+    merged = list(out)
+    for src in sources()[1:]:
+        data = remote_json(src, "/api/threads")
+        if not data:
+            continue
+        for t in data.get("threads", []):
+            tid = t["id"]
+            if ":" in tid:                       # already namespaced by that bridge
+                continue
+            t["id"] = f"{src['id']}:{tid}"
+            t["source"] = src["id"]
+            t["sourceName"] = src["name"]
+            merged.append(t)
+    merged.sort(key=lambda t: t.get("lastAt") or "", reverse=True)
+
     with _lock:
-        _cache.update(at=time.time(), data=out)
-    return out
+        _cache.update(at=time.time(), data=merged)
+    return merged
 
 
 KINDS_SQL = {
@@ -151,9 +210,14 @@ def slim(obj):
 
 
 def events(thread_id: str, after: int, limit: int = 300, kinds: str = "msg"):
+    src_id, tid = split_ns(thread_id)
+    if src_id != "local":
+        src = next((x for x in sources() if x["id"] == src_id), None)
+        data = remote_json(src, f"/api/threads/{tid}/events?after={after}&kinds={kinds}", timeout=4) if src else None
+        return (data or {}).get("events", [])
     keep = KINDS_SQL.get(kinds)
     where = "stream_id=? and sequence>? and aggregate_kind='thread'"
-    args = [thread_id, after]
+    args = [tid, after]
     if keep:
         where += " and event_type in (" + ",".join("?" * len(keep)) + ")"
         args += list(keep)
@@ -322,7 +386,23 @@ class WsClient:
 
 
 def dispatch(thread_id: str, text: str, mode: str = "start_immediately") -> dict:
-    """Send a user message into a thread."""
+    """Send a user message into a thread, on whichever machine owns it."""
+    src_id, tid = split_ns(thread_id)
+    if src_id != "local":
+        src = next((x for x in sources() if x["id"] == src_id), None)
+        if not src:
+            return {"ok": False, "errors": [f"unknown source {src_id}"]}
+        try:
+            req = urllib.request.Request(
+                src["url"] + "/api/send",
+                data=json.dumps({"thread": tid, "text": text, "mode": mode}).encode(),
+                headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=25) as r:
+                return json.loads(r.read() or b"{}")
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "errors": [f"{src['name']} unreachable: {e}"]}
+
+    thread_id = tid
     try:
         opener = ensure_session()
         ticket = http_post("/api/auth/websocket-ticket", {}, opener)["ticket"]
@@ -390,6 +470,12 @@ class Handler(BaseHTTPRequestHandler):
                 after = int(q.get("after", ["0"])[0])
                 kinds = q.get("kinds", ["msg"])[0]
                 self._json({"thread": tid, "events": events(tid, after, kinds=kinds)})
+            elif u.path == "/api/sources":
+                seen = []
+                for src in sources():
+                    reachable = True if src["id"] == "local" else remote_json(src, "/api/ping") is not None
+                    seen.append({**src, "reachable": reachable})
+                self._json({"sources": seen})
             elif u.path == "/api/ping":
                 self._json({"ok": True, "threads": len(threads()), "upstream": upstream()})
             else:

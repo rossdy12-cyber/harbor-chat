@@ -32,6 +32,7 @@
   .thr.on{background:#20100f;border-left:3px solid var(--red)}
   .thr .t{color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .thr .m{color:var(--dim);font-size:10.5px;margin-top:2px;display:flex;gap:8px}
+  .thr .m .src{color:var(--red);opacity:.75}
   #log{flex:1;overflow:auto;padding:8px 10px 96px;scroll-behavior:smooth}
   .ev{border-bottom:1px solid #1c0f0f;padding:4px 0}
   .ev .h{display:flex;gap:6px;align-items:baseline;color:var(--dim);font-size:10.5px}
@@ -93,7 +94,8 @@ async function loadThreads(){
       const el = document.createElement("div");
       el.className = "thr" + (t.id === thread ? " on" : "");
       el.innerHTML = `<div class="t">${escapeHtml(t.title)}</div>
-        <div class="m"><span>${t.events} ev</span><span>${t.lastAt ? fmt(t.lastAt) : ""}</span>
+        <div class="m"><span class="src">${escapeHtml(t.sourceName || t.source || "local")}</span>
+        <span>${t.events} ev</span><span>${t.lastAt ? fmt(t.lastAt) : ""}</span>
         <span>${t.lastRole || ""}</span></div>`;
       el.onclick = () => { thread = t.id; localStorage.setItem("hc.thread", thread);
         seen = Number(localStorage.getItem("hc.seen." + thread) || 0);

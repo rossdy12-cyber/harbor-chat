@@ -63,6 +63,10 @@ struct ThreadListView: View {
                 .foregroundStyle(Theme.ink)
                 .lineLimit(2)
             HStack(spacing: 8) {
+                if let src = thread.sourceName {
+                    Text(src.uppercased())
+                        .foregroundStyle(Theme.red.opacity(0.8))
+                }
                 Text("\(thread.events) ev")
                 Text(thread.lastAt.map { EventRow.clock($0) } ?? "")
                 if let role = thread.lastRole { Text(role) }

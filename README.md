@@ -86,3 +86,38 @@ session cookie, and caches that for 6 h. No desktop secret, no token scraping.
 | send | **verified** — returns the sequence, message lands as `user`, run starts |
 | compact | **verified** — dispatches `compact`, CLI compacts the thread |
 | iPhone app (SwiftUI project) | complete, needs a macOS build for the `.ipa` |
+
+## Two machines (this PC + Aether)
+
+The bridge is a **hub**, not a one-machine server: run `bridge.py` on each machine that has
+DeepAI Code history and list the others in `harbor-chat.json`.
+
+```json
+{
+  "name": "Desktop",
+  "sources": [
+    { "id": "aether", "name": "Aether", "url": "http://100.64.0.8:8787" }
+  ]
+}
+```
+
+- `GET /api/threads` merges every reachable source; thread ids come back namespaced
+  (`local:03e9d5da-…`, `aether:9d83b03a-…`) with `source`/`sourceName` alongside.
+- `GET /api/threads/<ns>/events` proxies to the owning bridge; `POST /api/send` and
+  `/api/compact` route to it too, so a message typed on the phone against an Aether thread is
+  dispatched by Aether's own DeepAI Code instance.
+- `GET /api/sources` reports each source and whether it answered.
+- A source that's asleep (Tailscale offline) simply drops out of the list; the others keep
+  working. Nothing is cached across machines — the owning bridge stays the source of truth.
+
+On Aether (one time):
+
+```powershell
+git clone https://github.com/rossdy12-cyber/harbor-chat
+cd harbor-chat
+start-bridge.bat            :: port 8787, same as here
+netsh advfirewall firewall add rule name="Harbor Chat" dir=in action=allow protocol=TCP localport=8787
+```
+
+Its `harbor-chat.json` can be edited to point back here if you want the reverse view, but only
+one side needs to aggregate — the phone talks to this PC and this PC fans out.

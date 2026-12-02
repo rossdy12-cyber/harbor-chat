@@ -9,6 +9,8 @@ struct ChatThread: Identifiable, Decodable, Hashable {
     let title: String
     let preview: String?
     let lastRole: String?
+    /// which machine this thread lives on ("Desktop", "Aether", …)
+    let sourceName: String?
 }
 
 struct ChatEvent: Identifiable, Decodable, Hashable {
