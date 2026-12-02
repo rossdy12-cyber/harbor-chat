@@ -53,6 +53,8 @@ jobs:
           ( cd out && zip -qry HarborChat.ipa Payload )
           ls -lh out/HarborChat.ipa
           shasum -a 256 out/HarborChat.ipa | tee out/HarborChat.ipa.sha256
+          # the store's other apps publish <DisplayName>.ipa - provide both names
+          cp out/HarborChat.ipa out/Harbor.ipa
 
       - name: Upload the .ipa
         uses: actions/upload-artifact@v4
@@ -104,5 +106,6 @@ jobs:
             Unsigned ipa, rebuilt on every push to `main`.
             The Stark Store signs it server-side (365-day concrete) and catalogues it.
           files: |
+            ios/out/Harbor.ipa
             ios/out/HarborChat.ipa
             ios/out/HarborChat.ipa.sha256
