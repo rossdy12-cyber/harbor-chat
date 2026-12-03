@@ -511,7 +511,9 @@ class Handler(BaseHTTPRequestHandler):
                     seen.append({**src, "reachable": reachable})
                 self._json({"sources": seen})
             elif u.path == "/api/ping":
-                self._json({"ok": True, "threads": len(threads()), "upstream": upstream()})
+                cached = _cache["data"]
+                self._json({"ok": True, "threads": len(cached) if cached else -1,
+                            "upstream": upstream(), "version": 2})
             else:
                 self._json({"error": "not found"}, 404)
         except BrokenPipeError:

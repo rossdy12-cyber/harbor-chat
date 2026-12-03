@@ -49,11 +49,18 @@ final class ChatStore: ObservableObject {
 
     private func pings(_ candidate: String) async -> Bool {
         guard let url = URL(string: candidate + "/api/ping") else { return false }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 3
-        guard let (_, resp) = try? await session.data(for: req),
-              let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return false }
-        return true
+        // the first request to a cold bridge can take a few seconds (db page-in), so give it
+        // room and one retry rather than writing a machine off as asleep
+        for attempt in 0..<2 {
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 6
+            if let (_, resp) = try? await session.data(for: req),
+               let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
+                return true
+            }
+            if attempt == 0 { try? await Task.sleep(nanoseconds: 400_000_000) }
+        }
+        return false
     }
 
     // MARK: lifecycle
