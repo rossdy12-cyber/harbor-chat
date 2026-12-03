@@ -1,6 +1,10 @@
 {
   "name": "Desktop",
   "sources": [
-    { "id": "aether", "name": "Aether", "url": "http://100.64.0.8:8787" }
+    {
+      "id": "aether",
+      "name": "Aether",
+      "url": "http://100.64.0.8:8787"
+    }
   ]
 }

@@ -38,6 +38,7 @@ import urllib.error
 import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import urllib.parse
 from urllib.parse import urlparse, parse_qs
 
 HOME = os.path.expanduser("~")
@@ -78,6 +79,8 @@ def base_url() -> str:
     return f"http://{host}:{port}"
 
 CONFIG = os.path.join(HERE, "harbor-chat.json")
+# set HARBOR_TOKEN on a machine to require it; the hub then needs the same value per source
+INBOUND_TOKEN = os.environ.get("HARBOR_TOKEN", "").strip()
 _remote_cache = {}
 
 
@@ -91,7 +94,8 @@ def sources():
     out = [{"id": "local", "name": cfg.get("name") or socket.gethostname(), "url": None}]
     for src in cfg.get("sources", []):
         if src.get("url"):
-            out.append({"id": src["id"], "name": src.get("name", src["id"]), "url": src["url"].rstrip("/")})
+            out.append({"id": src["id"], "name": src.get("name", src["id"]),
+                        "url": src["url"].rstrip("/"), "token": src.get("token") or ""})
     return out
 
 
@@ -108,8 +112,15 @@ def remote_json(src, path, timeout=2.5):
     hit = _remote_cache.get(key)
     if hit and time.time() - hit[0] < 8:
         return hit[1]
+    url = src["url"] + path
+    headers = {}
+    token = src.get("token") or ""
+    if token:
+        headers = {"Authorization": f"Bearer {token}", "X-Harbor-Token": token}
+        url += ("&" if "?" in url else "?") + "token=" + urllib.parse.quote(token)
     try:
-        with urllib.request.urlopen(src["url"] + path, timeout=timeout) as r:
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             data = json.loads(r.read())
     except Exception:
         data = None
@@ -170,8 +181,12 @@ def threads(force: bool = False):
             continue
         for t in data.get("threads", []):
             tid = t["id"]
-            if ":" in tid:                       # already namespaced by that bridge
-                continue
+            if ":" in tid:
+                prefix, _, rest = tid.partition(":")
+                if prefix == src["id"]:
+                    continue                     # that bridge already lists our threads
+                if prefix == "local":
+                    tid = rest                   # its own local threads, re-prefixed below
             t["id"] = f"{src['id']}:{tid}"
             t["source"] = src["id"]
             t["sourceName"] = src["name"]
@@ -393,10 +408,14 @@ def dispatch(thread_id: str, text: str, mode: str = "start_immediately") -> dict
         if not src:
             return {"ok": False, "errors": [f"unknown source {src_id}"]}
         try:
+            hdrs = {"Content-Type": "application/json"}
+            tok = src.get("token") or ""
+            if tok:
+                hdrs.update({"Authorization": f"Bearer {tok}", "X-Harbor-Token": tok})
             req = urllib.request.Request(
                 src["url"] + "/api/send",
                 data=json.dumps({"thread": tid, "text": text, "mode": mode}).encode(),
-                headers={"Content-Type": "application/json"}, method="POST")
+                headers=hdrs, method="POST")
             with urllib.request.urlopen(req, timeout=25) as r:
                 return json.loads(r.read() or b"{}")
         except Exception as e:  # noqa: BLE001
@@ -442,6 +461,18 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    def _authorised(self) -> bool:
+        if not INBOUND_TOKEN:
+            return True
+        given = (self.headers.get("X-Harbor-Token") or "").strip()
+        auth = (self.headers.get("Authorization") or "").strip()
+        if auth.lower().startswith("bearer "):
+            given = given or auth[7:].strip()
+        if not given:
+            q = parse_qs(urlparse(self.path).query)
+            given = (q.get("token", [""])[0] or "").strip()
+        return given == INBOUND_TOKEN
+
     def _json(self, obj, code=200):
         body = json.dumps(obj).encode()
         self.send_response(code)
@@ -452,6 +483,9 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        if not self._authorised():
+            self._json({"error": "unauthorised"}, 401)
+            return
         u = urlparse(self.path)
         q = parse_qs(u.query)
         try:
@@ -486,6 +520,9 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": str(e)}, 500)
 
     def do_POST(self):
+        if not self._authorised():
+            self._json({"error": "unauthorised"}, 401)
+            return
         u = urlparse(self.path)
         n = int(self.headers.get("Content-Length") or 0)
         try:
