@@ -31,9 +31,12 @@ final class ChatStore: ObservableObject {
     /// Cheap to try in order: MagicDNS first (survives a changed tailnet IP), then the literal
     /// address, then the LAN address for when the phone is on the same wifi without Tailscale.
     static let candidates = [
-        "http://desktop-81e1rf4.mesh.internal:8787",
+        // literals first: BloodMesh hands the phone DNS 100.100.100.100 with search domain
+        // mesh.internal, which is headscale's resolver, not a BloodMesh service - so names are
+        // hit and miss. IPs always work when the route does.
         "http://100.64.0.3:8787",
         "http://192.168.1.10:8787",
+        "http://desktop-81e1rf4.mesh.internal:8787",
     ]
 
     /// Pick the first base that answers /api/ping, so one dead route doesn't brick the app.
