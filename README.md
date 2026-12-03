@@ -121,3 +121,20 @@ netsh advfirewall firewall add rule name="Harbor Chat" dir=in action=allow proto
 
 Its `harbor-chat.json` can be edited to point back here if you want the reverse view, but only
 one side needs to aggregate — the phone talks to this PC and this PC fans out.
+
+## Reachability
+
+The app resolves its base at launch by pinging, in order:
+
+```
+http://desktop-81e1rf4.mesh.internal:8787   MagicDNS (survives a changed tailnet IP)
+http://100.64.0.3:8787                      the literal tailnet address
+http://192.168.1.10:8787                    LAN, for when the phone has no Tailscale
+```
+
+First one that answers /api/ping wins and is remembered. If the chosen base stops answering it
+re-resolves, so the header flips back to `live` without a relaunch. The web client is served by
+the bridge itself, so it just needs whichever URL you opened it from.
+
+Note from testing: on this PC the tailnet literal `100.64.0.3:8787` answered TCP but not HTTP,
+while MagicDNS and the LAN address both answered normally — hence trying several.

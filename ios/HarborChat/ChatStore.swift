@@ -13,8 +13,8 @@ final class ChatStore: ObservableObject {
     @Published var currentThreadID: String?
     @Published var banner: String?
 
-    /// where the bridge listens; set in Settings if the tailnet address changes
-    @AppStorage("bridgeBase") var base: String = "http://100.64.0.3:8787"
+    /// where the bridge answers; resolved at launch from the candidates below
+    @AppStorage("bridgeBase") var base: String = ""
     @AppStorage("kinds") var kinds: String = "msg"
 
     private var lastSeq: Int = 0
@@ -28,9 +28,38 @@ final class ChatStore: ObservableObject {
 
     var current: ChatThread? { threads.first { $0.id == currentThreadID } }
 
+    /// Cheap to try in order: MagicDNS first (survives a changed tailnet IP), then the literal
+    /// address, then the LAN address for when the phone is on the same wifi without Tailscale.
+    static let candidates = [
+        "http://desktop-81e1rf4.mesh.internal:8787",
+        "http://100.64.0.3:8787",
+        "http://192.168.1.10:8787",
+    ]
+
+    /// Pick the first base that answers /api/ping, so one dead route doesn't brick the app.
+    func resolveBase() async {
+        if !base.isEmpty, await pings(base) { return }
+        for candidate in Self.candidates {
+            if await pings(candidate) {
+                base = candidate
+                return
+            }
+        }
+    }
+
+    private func pings(_ candidate: String) async -> Bool {
+        guard let url = URL(string: candidate + "/api/ping") else { return false }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 3
+        guard let (_, resp) = try? await session.data(for: req),
+              let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return false }
+        return true
+    }
+
     // MARK: lifecycle
 
     func bootstrap() async {
+        await resolveBase()
         await loadThreads()
         if currentThreadID == nil { currentThreadID = threads.first?.id }
         lastSeq = Int(UserDefaults.standard.integer(forKey: "seq.\(currentThreadID ?? "-")"))
@@ -86,6 +115,7 @@ final class ChatStore: ObservableObject {
         } catch {
             state = .offline
             banner = "offline — last seen \(lastSeq) (\(error.localizedDescription))"
+            await resolveBase()
         }
     }
 
