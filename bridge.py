@@ -294,7 +294,7 @@ _agy_meta_cache: dict[str, bool] = {}  # conv_id -> is_root_conversation
 _agy_file_cache: dict[str, tuple[float, int, dict]] = {}  # conv_id -> (mtime, size, summary_dict)
 _USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 _AGY_MSG_RE = re.compile(
-    r"<SYSTEM_MESSAGE>\s*\[Message\]\s+timestamp=\S+\s+sender=([^\s/]+)\s+priority=\S+\s+content=(.*?)\s*</SYSTEM_MESSAGE>",
+    r"\[Message\]\s+[^\n]*?\bsender=([^\s/]+)\s+[^\n]*?\bcontent=(.*?)\s*</SYSTEM_MESSAGE>",
     re.DOTALL,
 )
 _UUID_RE = re.compile(r"\b([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b", re.IGNORECASE)
@@ -438,7 +438,7 @@ def _scan_agy_threads() -> list[dict]:
                     tname = t_calls[0].get("name", "tool") if isinstance(t_calls[0], dict) else "tool"
                     preview = f"[running {tname}…]"
                     last_role = "assistant"
-            elif stype == "USER_INPUT":
+            elif stype in ("USER_INPUT", "SYSTEM_MESSAGE"):
                 u_txt = _clean_agy_user_text(str(obj.get("content") or "")).replace("\n", " ")
                 if u_txt:
                     preview = u_txt[:120]
@@ -479,7 +479,7 @@ def _parse_agy_step_line(line: str, after: int, kinds: str) -> tuple[int, dict |
     stype = obj.get("type") or "STEP"
     at = obj.get("created_at") or ""
 
-    if stype == "USER_INPUT":
+    if stype in ("USER_INPUT", "SYSTEM_MESSAGE"):
         clean = _clean_agy_user_text(str(obj.get("content") or ""))
         if not clean:
             if kinds == "all":
@@ -598,7 +598,7 @@ def agy_send(conv_id: str, text: str) -> dict:
     try:
         kw = {"creationflags": 0x08000000} if os.name == "nt" else {}
         r = subprocess.run(
-            [AGY_LANG_SERVER, "agentapi", "send-message", conv_id, text],
+            [AGY_LANG_SERVER, "agentapi", "send-message", "--title=Ross (Harbor iPhone)", conv_id, text],
             capture_output=True, text=True, timeout=20, **kw,
         )
         if r.returncode != 0:
