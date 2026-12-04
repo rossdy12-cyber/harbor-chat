@@ -293,6 +293,10 @@ def _tail_deepai_index():
 _agy_meta_cache: dict[str, bool] = {}  # conv_id -> is_root_conversation
 _agy_file_cache: dict[str, tuple[float, int, dict]] = {}  # conv_id -> (mtime, size, summary_dict)
 _USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+_AGY_MSG_RE = re.compile(
+    r"<SYSTEM_MESSAGE>\s*\[Message\]\s+timestamp=\S+\s+sender=([^\s/]+)\s+priority=\S+\s+content=(.*?)\s*</SYSTEM_MESSAGE>",
+    re.DOTALL,
+)
 _UUID_RE = re.compile(r"\b([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b", re.IGNORECASE)
 
 
@@ -300,6 +304,9 @@ def _clean_agy_user_text(raw: str) -> str:
     if not raw:
         return ""
     if "<SYSTEM_MESSAGE>" in raw and "<USER_REQUEST>" not in raw:
+        m_msg = _AGY_MSG_RE.search(raw)
+        if m_msg:
+            return m_msg.group(2).strip()
         return ""
     m = _USER_REQ_RE.search(raw)
     if m:
