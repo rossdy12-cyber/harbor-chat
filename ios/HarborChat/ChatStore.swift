@@ -70,6 +70,7 @@ final class ChatStore: ObservableObject {
     @Published var currentThreadID: String?
     @Published var engineFilter: EngineFilter = .all
     @Published var banner: String?
+    @Published var actionError: String?
 
     @AppStorage("harborBaseV2") var base: String = ""
     @AppStorage("harborUsername") var savedUsername: String = ""
@@ -78,11 +79,13 @@ final class ChatStore: ObservableObject {
     private var authToken: String = HarborKeychain.loadToken()
     private var lastSeq: Int = 0
     private var pollTask: Task<Void, Never>?
+    private var isPolling: Bool = false
+    private var consecutiveFailures: Int = 0
 
     private let session: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 14
-        cfg.timeoutIntervalForResource = 25
+        cfg.timeoutIntervalForRequest = 16
+        cfg.timeoutIntervalForResource = 30
         cfg.waitsForConnectivity = false
         return URLSession(configuration: cfg)
     }()
@@ -118,6 +121,12 @@ final class ChatStore: ObservableObject {
         "http://192.168.1.10:8787",
     ]
 
+    private static func isCancelled(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if let u = error as? URLError, u.code == .cancelled { return true }
+        return false
+    }
+
     // MARK: Discovery & Auth
 
     func resolveBase() async -> PingResponse? {
@@ -139,7 +148,7 @@ final class ChatStore: ObservableObject {
         guard let url = URL(string: trimmed + "/api/ping") else { return nil }
         for attempt in 0..<2 {
             var req = URLRequest(url: url)
-            req.timeoutInterval = 6
+            req.timeoutInterval = 7
             if !authToken.isEmpty {
                 req.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
             }
@@ -192,6 +201,8 @@ final class ChatStore: ObservableObject {
     }
 
     private func enterAuthenticatedSession() async {
+        consecutiveFailures = 0
+        banner = nil
         await loadThreads()
         if currentThreadID == nil || !threads.contains(where: { $0.id == currentThreadID }) {
             currentThreadID = threads.first?.id
@@ -287,6 +298,8 @@ final class ChatStore: ObservableObject {
         events = []
         currentThreadID = nil
         authError = nil
+        actionError = nil
+        banner = nil
         authState = .needsLogin
     }
 
@@ -297,13 +310,14 @@ final class ChatStore: ObservableObject {
         pollTask = Task { [weak self] in
             var tick = 0
             while !Task.isCancelled {
+                let delay: UInt64 = self?.state == .offline ? 4_500_000_000 : 2_000_000_000
+                try? await Task.sleep(nanoseconds: delay)
+                if Task.isCancelled { break }
                 await self?.poll()
                 tick += 1
                 if tick % 4 == 0 {
                     await self?.loadThreads()
                 }
-                let delay: UInt64 = self?.state == .offline ? 5_000_000_000 : 1_800_000_000
-                try? await Task.sleep(nanoseconds: delay)
             }
         }
     }
@@ -316,13 +330,18 @@ final class ChatStore: ObservableObject {
             let res: ThreadsResponse = try await get("/api/threads")
             threads = res.threads
             if let desk = res.desktopOnline { desktopOnline = desk }
+            consecutiveFailures = 0
             if state == .offline { state = .idle }
             banner = nil
         } catch AuthError.unauthorised {
             handleUnauthorised()
         } catch {
-            state = .offline
-            banner = "Reconnecting to Harbor Hub… (\(error.localizedDescription))"
+            if Self.isCancelled(error) { return }
+            consecutiveFailures += 1
+            if consecutiveFailures >= 3 {
+                state = .offline
+                banner = "Reconnecting to Harbor Hub…"
+            }
         }
     }
 
@@ -331,27 +350,37 @@ final class ChatStore: ObservableObject {
         currentThreadID = id
         lastSeq = 0
         events = []
+        actionError = nil
         Task { await poll() }
     }
 
     func poll() async {
-        guard isAuthenticated, let id = currentThreadID else { return }
+        guard isAuthenticated, !isPolling, let id = currentThreadID else { return }
+        isPolling = true
+        defer { isPolling = false }
+
         let encoded = Self.encodeSegment(id)
         do {
             let res: EventsResponse = try await get("/api/threads/\(encoded)/events?after=\(lastSeq)&kinds=\(kinds)")
+            guard id == currentThreadID else { return }
+            consecutiveFailures = 0
+            banner = nil
             if !res.events.isEmpty {
                 merge(res.events)
                 state = .live
             } else if state != .sending {
                 state = .idle
             }
-            banner = nil
         } catch AuthError.unauthorised {
             handleUnauthorised()
         } catch {
-            state = .offline
-            banner = "Connection interrupted — re-resolving Harbor endpoint…"
-            _ = await resolveBase()
+            if Self.isCancelled(error) { return }
+            consecutiveFailures += 1
+            if consecutiveFailures >= 3 {
+                state = .offline
+                banner = "Connection interrupted — reconnecting…"
+                _ = await resolveBase()
+            }
         }
     }
 
@@ -370,34 +399,50 @@ final class ChatStore: ObservableObject {
     func send(_ text: String) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let id = currentThreadID, !trimmed.isEmpty else { return }
+        actionError = nil
         state = .sending
         do {
             let res: SendResult = try await post("/api/send", ["thread": id, "text": trimmed])
             if res.ok == false {
                 let errMsg = res.errors?.joined(separator: "; ") ?? res.error ?? "Send rejected"
-                banner = "Send error: \(errMsg)"
+                actionError = errMsg
+                state = .idle
+                return
             }
-            try? await Task.sleep(nanoseconds: 350_000_000)
+            if let redirectedId = res.threadId, !redirectedId.isEmpty, redirectedId != id {
+                await loadThreads()
+                select(redirectedId)
+                return
+            }
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            state = .live
             await poll()
         } catch AuthError.unauthorised {
             handleUnauthorised()
         } catch {
-            state = .offline
-            banner = "Send failed: \(error.localizedDescription)"
+            if Self.isCancelled(error) { return }
+            state = .idle
+            actionError = "Send failed: \(error.localizedDescription)"
         }
     }
 
     func compact() async {
         guard let id = currentThreadID else { return }
+        actionError = nil
         state = .sending
         do {
-            let _: SendResult = try await post("/api/compact", ["thread": id])
+            let res: SendResult = try await post("/api/compact", ["thread": id])
+            if res.ok == false {
+                actionError = res.errors?.joined(separator: "; ") ?? res.error ?? "Compact failed"
+            }
+            state = .idle
             await poll()
         } catch AuthError.unauthorised {
             handleUnauthorised()
         } catch {
-            state = .offline
-            banner = "Compact failed: \(error.localizedDescription)"
+            if Self.isCancelled(error) { return }
+            state = .idle
+            actionError = "Compact failed: \(error.localizedDescription)"
         }
     }
 
@@ -412,25 +457,28 @@ final class ChatStore: ObservableObject {
                 "text": trimmed,
             ])
             if res.ok == false {
+                state = .idle
                 return res.errors?.joined(separator: "; ") ?? res.error ?? "Could not start chat."
             }
-            try? await Task.sleep(nanoseconds: 500_000_000)
+            try? await Task.sleep(nanoseconds: 450_000_000)
             await loadThreads()
             if let tid = res.threadId, !tid.isEmpty {
                 select(tid)
             } else if let newest = threads.first {
                 select(newest.id)
             }
+            state = .live
             return nil
         } catch AuthError.unauthorised {
             handleUnauthorised()
             return "Session expired — please sign in again."
         } catch {
+            state = .idle
             return error.localizedDescription
         }
     }
 
-    // MARK: Transport
+    // MARK: Transport (with 1-retry resilience on mobile handoff)
 
     private enum AuthError: Error { case unauthorised }
 
@@ -456,30 +504,58 @@ final class ChatStore: ObservableObject {
 
     private func get<T: Decodable>(_ path: String) async throws -> T {
         guard let url = buildURL(path) else { throw URLError(.badURL) }
-        var req = URLRequest(url: url)
-        if !authToken.isEmpty {
-            req.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
+        var lastError: Error = URLError(.badServerResponse)
+        for attempt in 0..<2 {
+            do {
+                var req = URLRequest(url: url)
+                if !authToken.isEmpty {
+                    req.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
+                }
+                let (data, resp) = try await session.data(for: req)
+                guard let http = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+                if http.statusCode == 401 { throw AuthError.unauthorised }
+                guard (200..<300).contains(http.statusCode) else { throw URLError(.badServerResponse) }
+                return try JSONDecoder().decode(T.self, from: data)
+            } catch AuthError.unauthorised {
+                throw AuthError.unauthorised
+            } catch {
+                if Self.isCancelled(error) { throw error }
+                lastError = error
+                if attempt == 0 {
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                }
+            }
         }
-        let (data, resp) = try await session.data(for: req)
-        guard let http = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }
-        if http.statusCode == 401 { throw AuthError.unauthorised }
-        guard (200..<300).contains(http.statusCode) else { throw URLError(.badServerResponse) }
-        return try JSONDecoder().decode(T.self, from: data)
+        throw lastError
     }
 
     private func post<T: Decodable>(_ path: String, _ body: [String: String]) async throws -> T {
         guard let url = buildURL(path) else { throw URLError(.badURL) }
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if !authToken.isEmpty {
-            req.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
+        var lastError: Error = URLError(.badServerResponse)
+        for attempt in 0..<2 {
+            do {
+                var req = URLRequest(url: url)
+                req.httpMethod = "POST"
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                if !authToken.isEmpty {
+                    req.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
+                }
+                req.httpBody = try JSONEncoder().encode(body)
+                let (data, resp) = try await session.data(for: req)
+                guard let http = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+                if http.statusCode == 401 { throw AuthError.unauthorised }
+                return try JSONDecoder().decode(T.self, from: data)
+            } catch AuthError.unauthorised {
+                throw AuthError.unauthorised
+            } catch {
+                if Self.isCancelled(error) { throw error }
+                lastError = error
+                if attempt == 0 {
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                }
+            }
         }
-        req.httpBody = try JSONEncoder().encode(body)
-        let (data, resp) = try await session.data(for: req)
-        guard let http = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }
-        if http.statusCode == 401 { throw AuthError.unauthorised }
-        return try JSONDecoder().decode(T.self, from: data)
+        throw lastError
     }
 
     private func postUnchecked<T: Decodable>(_ path: String, _ body: [String: String]) async throws -> T {

@@ -12,6 +12,24 @@ struct ChatView: View {
                 if let current = store.current {
                     threadHeaderBar(current)
                 }
+                if let err = store.actionError {
+                    HStack(spacing: 8) {
+                        Text(err)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(Color(red: 1, green: 0.75, blue: 0.75))
+                        Spacer()
+                        Button {
+                            store.actionError = nil
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(Theme.dim)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Theme.oxblood.opacity(0.65))
+                    .overlay(HairlineRule(), alignment: .bottom)
+                }
                 if let banner = store.banner {
                     BannerView(text: banner)
                 }

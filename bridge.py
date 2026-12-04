@@ -458,82 +458,125 @@ def _scan_agy_threads() -> list[dict]:
     return out
 
 
+_agy_byte_cursor: dict[str, tuple[int, int]] = {}  # conv_id -> (last_seq, byte_offset)
+
+
+def _parse_agy_step_line(line: str, after: int, kinds: str) -> tuple[int, dict | None]:
+    try:
+        obj = json.loads(line)
+    except Exception:
+        return 0, None
+    seq = int(obj.get("step_index") or 0)
+    if seq <= after:
+        return seq, None
+    stype = obj.get("type") or "STEP"
+    at = obj.get("created_at") or ""
+
+    if stype == "USER_INPUT":
+        clean = _clean_agy_user_text(str(obj.get("content") or ""))
+        if not clean:
+            if kinds == "all":
+                return seq, {"seq": seq, "type": "system.wakeup", "at": at, "payload": {"status": "wakeup"}}
+            return seq, None
+        return seq, {"seq": seq, "type": "user.prompt", "at": at, "payload": {"role": "user", "text": clean[:4000]}}
+
+    if stype == "PLANNER_RESPONSE":
+        content = str(obj.get("content") or "").strip()
+        thinking = str(obj.get("thinking") or "").strip()
+        raw_tools = obj.get("tool_calls") or []
+        tool_summaries = []
+        for tc in raw_tools:
+            if isinstance(tc, dict):
+                tname = tc.get("name") or "tool"
+                args = tc.get("args") or tc.get("arguments") or {}
+                tsum = ""
+                if isinstance(args, dict):
+                    tsum = str(args.get("toolSummary") or args.get("Path") or args.get("query") or args.get("CommandLine") or "")[:90]
+                tool_summaries.append(f"{tname}({tsum})" if tsum else tname)
+        if not content and not tool_summaries and kinds == "msg" and not thinking:
+            return seq, None
+        payload: dict = {"role": "assistant"}
+        if content:
+            payload["text"] = content[:6000]
+        elif tool_summaries:
+            payload["text"] = "⚡ " + " · ".join(tool_summaries)
+        if thinking:
+            payload["thinking"] = thinking[:1800]
+        if tool_summaries and content:
+            payload["tools"] = tool_summaries
+        ev_type = "tool.call" if (tool_summaries and not content) else "assistant.response"
+        return seq, {"seq": seq, "type": ev_type, "at": at, "payload": payload}
+
+    if kinds == "all":
+        return seq, {
+            "seq": seq,
+            "type": stype.lower(),
+            "at": at,
+            "payload": {"status": str(obj.get("status") or ""), "text": str(obj.get("content") or "")[:500]},
+        }
+    return seq, None
+
+
 def agy_events(conv_id: str, after: int, limit: int = 250, kinds: str = "msg") -> list[dict]:
     tf = os.path.join(AGY_BRAIN, conv_id, ".system_generated", "logs", "transcript.jsonl")
     if not os.path.isfile(tf):
         return []
-    parsed_events: list[dict] = []
     try:
-        with open(tf, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                except Exception:
-                    continue
-                seq = int(obj.get("step_index") or 0)
-                if seq <= after:
-                    continue
-                stype = obj.get("type") or "STEP"
-                at = obj.get("created_at") or ""
+        st = os.stat(tf)
+    except OSError:
+        return []
 
-                if stype == "USER_INPUT":
-                    clean = _clean_agy_user_text(str(obj.get("content") or ""))
-                    if not clean:
-                        if kinds == "all":
-                            parsed_events.append({
-                                "seq": seq,
-                                "type": "system.wakeup",
-                                "at": at,
-                                "payload": {"status": "wakeup"},
-                            })
+    cursor = _agy_byte_cursor.get(conv_id)
+    if after > 0 and cursor is not None:
+        cached_seq, cached_off = cursor
+        if st.st_size == cached_off and after >= cached_seq:
+            return []
+        if st.st_size >= cached_off and after >= cached_seq:
+            parsed_tail: list[dict] = []
+            max_seq = cached_seq
+            try:
+                with open(tf, "rb") as f:
+                    f.seek(cached_off)
+                    raw_new = f.read()
+                    new_off = cached_off + len(raw_new)
+                for raw_ln in raw_new.decode("utf-8", errors="replace").splitlines():
+                    raw_ln = raw_ln.strip()
+                    if not raw_ln:
                         continue
-                    parsed_events.append({
-                        "seq": seq,
-                        "type": "user.prompt",
-                        "at": at,
-                        "payload": {"role": "user", "text": clean[:4000]},
-                    })
-                elif stype == "PLANNER_RESPONSE":
-                    content = str(obj.get("content") or "").strip()
-                    thinking = str(obj.get("thinking") or "").strip()
-                    raw_tools = obj.get("tool_calls") or []
-                    tool_summaries = []
-                    for tc in raw_tools:
-                        if isinstance(tc, dict):
-                            tname = tc.get("name") or "tool"
-                            args = tc.get("args") or tc.get("arguments") or {}
-                            tsum = ""
-                            if isinstance(args, dict):
-                                tsum = str(args.get("toolSummary") or args.get("Path") or args.get("query") or args.get("CommandLine") or "")[:90]
-                            tool_summaries.append(f"{tname}({tsum})" if tsum else tname)
-                    if not content and not tool_summaries and kinds == "msg" and not thinking:
-                        continue
-                    payload: dict = {"role": "assistant"}
-                    if content:
-                        payload["text"] = content[:6000]
-                    elif tool_summaries:
-                        payload["text"] = "⚡ " + " · ".join(tool_summaries)
-                    if thinking:
-                        payload["thinking"] = thinking[:1800]
-                    if tool_summaries and content:
-                        payload["tools"] = tool_summaries
-                    ev_type = "tool.call" if (tool_summaries and not content) else "assistant.response"
-                    parsed_events.append({
-                        "seq": seq,
-                        "type": ev_type,
-                        "at": at,
-                        "payload": payload,
-                    })
-                elif kinds == "all":
-                    parsed_events.append({
-                        "seq": seq,
-                        "type": stype.lower(),
-                        "at": at,
-                        "payload": {"status": str(obj.get("status") or ""), "text": str(obj.get("content") or "")[:500]},
-                    })
+                    s_idx, ev = _parse_agy_step_line(raw_ln, after, kinds)
+                    if s_idx > max_seq:
+                        max_seq = s_idx
+                    if ev is not None:
+                        parsed_tail.append(ev)
+                if raw_new.endswith(b"\n"):
+                    _agy_byte_cursor[conv_id] = (max_seq, new_off)
+                return parsed_tail[:limit]
+            except Exception:
+                pass
+
+    # Initial load (after == 0) or cache miss: seek to last 2MB so multi-60MB transcripts load in <15ms
+    parsed_events: list[dict] = []
+    max_seq = 0
+    try:
+        with open(tf, "rb") as f:
+            start_off = max(0, st.st_size - 2_097_152) if after == 0 else 0
+            f.seek(start_off)
+            chunk = f.read()
+            end_off = start_off + len(chunk)
+        lines = chunk.decode("utf-8", errors="replace").splitlines()
+        if start_off > 0 and lines:
+            lines = lines[1:]
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            s_idx, ev = _parse_agy_step_line(line, after, kinds)
+            if s_idx > max_seq:
+                max_seq = s_idx
+            if ev is not None:
+                parsed_events.append(ev)
+        if chunk.endswith(b"\n") and max_seq > 0:
+            _agy_byte_cursor[conv_id] = (max_seq, end_off)
     except Exception:
         return []
 
@@ -1001,6 +1044,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Harbor-Token")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Connection", "close")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
