@@ -150,4 +150,16 @@ struct SendResult: Decodable {
     let threadId: String?
     let errors: [String]?
     let error: String?
+    let message: String?
+}
+
+struct PushStatusResponse: Decodable {
+    let ok: Bool?
+    let apnsKeyReady: Bool?
+    let teamId: String?
+    let keyId: String?
+    let profileInstalled: Bool?
+    let apsEnvironment: String?
+    let profileExpiresAt: String?
+    let registeredDevices: Int?
 }

@@ -1,7 +1,62 @@
 import SwiftUI
+import UIKit
+import UserNotifications
+
+final class HarborAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
+    func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        UNUserNotificationCenter.current().delegate = self
+        return true
+    }
+
+    func application(
+        _ application: UIApplication,
+        didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
+    ) {
+        let hex = deviceToken.map { String(format: "%02x", $0) }.joined()
+        Task { @MainActor in
+            ChatStore.shared?.didRegisterAPNsToken(hex)
+        }
+    }
+
+    func application(
+        _ application: UIApplication,
+        didFailToRegisterForRemoteNotificationsWithError error: Error
+    ) {
+        let msg = error.localizedDescription
+        Task { @MainActor in
+            ChatStore.shared?.didFailAPNsRegistration(msg)
+        }
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .list, .sound])
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        let tid = response.notification.request.content.userInfo["threadId"] as? String
+        if let tid, !tid.isEmpty {
+            Task { @MainActor in
+                ChatStore.shared?.select(tid)
+            }
+        }
+        completionHandler()
+    }
+}
 
 @main
 struct HarborChatApp: App {
+    @UIApplicationDelegateAdaptor(HarborAppDelegate.self) private var appDelegate
     @StateObject private var store = ChatStore()
 
     var body: some Scene {

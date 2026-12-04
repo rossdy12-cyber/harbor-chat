@@ -6,8 +6,8 @@ options:
   createIntermediateGroups: true
 settings:
   base:
-    MARKETING_VERSION: "2.0.1"
-    CURRENT_PROJECT_VERSION: "21"
+    MARKETING_VERSION: "2.1.0"
+    CURRENT_PROJECT_VERSION: "22"
     SWIFT_VERSION: "5.9"
 targets:
   HarborChat:
@@ -15,6 +15,10 @@ targets:
     platform: iOS
     sources:
       - path: HarborChat
+    entitlements:
+      path: HarborChat/HarborChat.entitlements
+      properties:
+        aps-environment: development
     info:
       path: HarborChat/Info.plist
       properties:
@@ -25,6 +29,8 @@ targets:
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
         UIUserInterfaceStyle: Dark
+        UIBackgroundModes:
+          - remote-notification
         NSLocalNetworkUsageDescription: Harbor connects to your Desktop and TrueNAS DeepAI and Antigravity bridges over your local network or Tailscale.
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
@@ -34,3 +40,4 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         TARGETED_DEVICE_FAMILY: "1"
         GENERATE_INFOPLIST_FILE: "NO"
+        CODE_SIGN_ENTITLEMENTS: HarborChat/HarborChat.entitlements

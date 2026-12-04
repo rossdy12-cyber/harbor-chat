@@ -1,6 +1,8 @@
 import Foundation
 import Security
 import SwiftUI
+import UIKit
+import UserNotifications
 
 enum HarborKeychain {
     private static let service = "com.harbor.chat.auth.v2"
@@ -52,6 +54,8 @@ enum HarborKeychain {
 
 @MainActor
 final class ChatStore: ObservableObject {
+    static weak var shared: ChatStore?
+
     enum State { case live, idle, offline, sending }
     enum AuthState: Equatable {
         case checking
@@ -71,6 +75,17 @@ final class ChatStore: ObservableObject {
     @Published var engineFilter: EngineFilter = .all
     @Published var banner: String?
     @Published var actionError: String?
+
+    @AppStorage("harborPushEnabled") var pushEnabled: Bool = true {
+        didSet { Task { await syncPushRegistration() } }
+    }
+    @Published var apnsTokenHex: String = UserDefaults.standard.string(forKey: "harbor.apnsTokenHex") ?? ""
+    @Published var apnsStatusText: String = "Requesting Apple Push token…"
+    @Published var serverHasPushProfile: Bool = false
+
+    init() {
+        Self.shared = self
+    }
 
     @AppStorage("harborBaseV2") var base: String = ""
     @AppStorage("harborUsername") var savedUsername: String = ""
@@ -203,6 +218,9 @@ final class ChatStore: ObservableObject {
     private func enterAuthenticatedSession() async {
         consecutiveFailures = 0
         banner = nil
+        requestPushNotifications()
+        await refreshPushStatus()
+        await syncPushRegistration()
         await loadThreads()
         if currentThreadID == nil || !threads.contains(where: { $0.id == currentThreadID }) {
             currentThreadID = threads.first?.id
@@ -211,6 +229,91 @@ final class ChatStore: ObservableObject {
         events = []
         await poll()
         startPolling()
+    }
+
+    // MARK: Apple Push Notifications (APNs)
+
+    func requestPushNotifications() {
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
+            guard granted else {
+                Task { @MainActor in
+                    self.apnsStatusText = "Notifications disabled in iOS Settings."
+                }
+                return
+            }
+            DispatchQueue.main.async {
+                UIApplication.shared.registerForRemoteNotifications()
+            }
+        }
+    }
+
+    func didRegisterAPNsToken(_ hex: String) {
+        apnsTokenHex = hex
+        UserDefaults.standard.set(hex, forKey: "harbor.apnsTokenHex")
+        apnsStatusText = "APNs Token Active (\(hex.prefix(10))…)"
+        Task { await syncPushRegistration() }
+    }
+
+    func didFailAPNsRegistration(_ errorMessage: String) {
+        if errorMessage.localizedCaseInsensitiveContains("aps-environment") {
+            apnsStatusText = serverHasPushProfile
+                ? "Reinstall Harbor from Stark Store once to activate Push profile."
+                : "Upload com.harbor.chat.mobileprovision below to enable APNs."
+        } else {
+            apnsStatusText = "APNs: \(errorMessage)"
+        }
+    }
+
+    func refreshPushStatus() async {
+        guard isAuthenticated else { return }
+        if let st: PushStatusResponse = try? await get("/api/push/status") {
+            serverHasPushProfile = (st.profileInstalled == true && st.apsEnvironment != nil)
+            if !apnsTokenHex.isEmpty {
+                apnsStatusText = "Connected · Team \(st.teamId ?? "G42YL9QS8W") (\(apnsTokenHex.prefix(8))…)"
+            } else if serverHasPushProfile {
+                apnsStatusText = "Push Profile Ready on Stark Store — reinstall Harbor once to bind token."
+            } else {
+                apnsStatusText = "APNs Key \(st.keyId ?? "HF7B387X74") Ready · Needs com.harbor.chat profile"
+            }
+        }
+    }
+
+    func syncPushRegistration() async {
+        guard isAuthenticated, !apnsTokenHex.isEmpty else { return }
+        _ = try? await post("/api/push/register", [
+            "token": apnsTokenHex,
+            "enabled": pushEnabled ? "true" : "false",
+            "bundleId": Bundle.main.bundleIdentifier ?? "com.harbor.chat",
+        ]) as SendResult
+    }
+
+    func sendTestPush() async -> String {
+        do {
+            let res: SendResult = try await post("/api/push/test", [
+                "threadId": currentThreadID ?? "",
+            ])
+            if res.ok == true {
+                return "Sent live Apple APNs push — check your Lock Screen / banner!"
+            }
+            return res.error ?? "APNs device token not registered yet."
+        } catch {
+            return "Push test failed: \(error.localizedDescription)"
+        }
+    }
+
+    func uploadProvisioningProfile(_ data: Data) async -> String {
+        do {
+            let res: SendResult = try await post("/api/push/upload-profile", [
+                "provBase64": data.base64EncodedString(),
+            ])
+            await refreshPushStatus()
+            if res.ok == true {
+                return res.message ?? "Installed Push profile & re-signed Harbor Chat on Stark Store!"
+            }
+            return res.error ?? "Profile upload rejected."
+        } catch {
+            return "Upload failed: \(error.localizedDescription)"
+        }
     }
 
     func setupAccount(pin: String, username: String, password: String) async {

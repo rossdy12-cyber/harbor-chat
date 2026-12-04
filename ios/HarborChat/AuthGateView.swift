@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct AuthGateView: View {
     @EnvironmentObject private var store: ChatStore
@@ -215,6 +216,8 @@ struct AccountSettingsSheet: View {
     @State private var newPassword = ""
     @State private var feedback: String?
     @State private var isError = false
+    @State private var pushFeedback: String?
+    @State private var showProfilePicker = false
 
     var body: some View {
         NavigationStack {
@@ -250,6 +253,46 @@ struct AccountSettingsSheet: View {
                             Text("Messages & Tools").tag("msg")
                             Text("All Raw Events").tag("all")
                         }
+                    }
+
+                    Section {
+                        Toggle("Agent Reply Push Alerts", isOn: $store.pushEnabled)
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("APNs Status (Team G42YL9QS8W)")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Theme.dim)
+                            Text(store.apnsStatusText)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(store.apnsTokenHex.isEmpty ? Theme.warn : Theme.ok)
+                        }
+
+                        Button {
+                            Task {
+                                pushFeedback = "Sending test push…"
+                                pushFeedback = await store.sendTestPush()
+                            }
+                        } label: {
+                            Label("Send Test Push Notification", systemImage: "bell.badge.fill")
+                                .foregroundStyle(Theme.agy)
+                        }
+
+                        Button {
+                            showProfilePicker = true
+                        } label: {
+                            Label("Import com.harbor.chat.mobileprovision", systemImage: "doc.badge.plus")
+                                .foregroundStyle(Theme.red)
+                        }
+
+                        if let pushFeedback {
+                            Text(pushFeedback)
+                                .font(.caption)
+                                .foregroundStyle(Theme.ink)
+                        }
+                    } header: {
+                        Text("Apple Push Notifications (APNs)")
+                    } footer: {
+                        Text("TrueNAS already holds your Apple APNs key (HF7B387X74). If APNs awaits an explicit profile, create App ID 'com.harbor.chat' with Push Notifications on developer.apple.com, generate an iOS Development profile, and import it here (or drop it into DuoSync) — Stark Store will re-sign Harbor automatically.")
                     }
 
                     Section("Change Username or Password") {
@@ -307,6 +350,29 @@ struct AccountSettingsSheet: View {
             }
             .onAppear {
                 newUsername = store.currentUsername
+                Task { await store.refreshPushStatus() }
+            }
+            .fileImporter(
+                isPresented: $showProfilePicker,
+                allowedContentTypes: [.data, .item],
+                allowsMultipleSelection: false
+            ) { result in
+                switch result {
+                case .success(let urls):
+                    guard let url = urls.first else { return }
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    if let data = try? Data(contentsOf: url) {
+                        Task {
+                            pushFeedback = "Uploading profile & re-signing Harbor…"
+                            pushFeedback = await store.uploadProvisioningProfile(data)
+                        }
+                    } else {
+                        pushFeedback = "Could not read selected .mobileprovision file."
+                    }
+                case .failure(let err):
+                    pushFeedback = err.localizedDescription
+                }
             }
         }
     }

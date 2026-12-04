@@ -17,7 +17,7 @@ concurrency:
 env:
   APP_NAME: Harbor
   BUNDLE_ID: com.harbor.chat
-  VERSION: 2.0.${{ github.run_number }}
+  VERSION: 2.1.${{ github.run_number }}
   STORE_URL: https://navidrome.nas-server.co.uk
 
 jobs:
