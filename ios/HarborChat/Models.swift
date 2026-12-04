@@ -1,16 +1,32 @@
 import Foundation
 
-// MARK: - wire types (must match bridge.py)
+enum EngineFilter: String, CaseIterable, Identifiable {
+    case all = "All"
+    case antigravity = "Antigravity"
+    case deepai = "DeepAI"
+    var id: String { rawValue }
+}
 
 struct ChatThread: Identifiable, Decodable, Hashable {
     let id: String
+    let engine: String?
     let events: Int
     let lastAt: String?
     let title: String
     let preview: String?
     let lastRole: String?
-    /// which machine this thread lives on ("Desktop", "Aether", …)
     let sourceName: String?
+
+    var isAntigravity: Bool {
+        if let e = engine?.lowercased(), e.contains("antigravity") || e == "agy" {
+            return true
+        }
+        return id.contains("agy:")
+    }
+
+    var engineBadge: String {
+        isAntigravity ? "ANTIGRAVITY" : "DEEPAI"
+    }
 }
 
 struct ChatEvent: Identifiable, Decodable, Hashable {
@@ -30,8 +46,17 @@ struct ChatEvent: Identifiable, Decodable, Hashable {
 
     var role: String? { payload["role"]?.stringValue }
     var streaming: Bool { payload["streaming"]?.boolValue ?? false }
+    var thinking: String? {
+        guard let t = payload["thinking"]?.stringValue, !t.isEmpty else { return nil }
+        return t
+    }
+    var toolsList: [String] {
+        guard case .array(let items)? = payload["tools"] else { return [] }
+        return items.compactMap { $0.stringValue }
+    }
+
     var detail: String? {
-        let skip: Set<String> = ["text", "message", "summary", "title", "role", "streaming"]
+        let skip: Set<String> = ["text", "message", "summary", "title", "role", "streaming", "thinking", "tools"]
         let rest = payload.dictionaryValue.filter { !skip.contains($0.key) && !$0.value.isNull }
         guard !rest.isEmpty else { return nil }
         let encoder = JSONEncoder()
@@ -43,7 +68,6 @@ struct ChatEvent: Identifiable, Decodable, Hashable {
         return nil
     }
 
-    /// what the UI colours by
     var kind: String {
         let t = type.lowercased()
         if role == "user" { return "user" }
@@ -52,8 +76,6 @@ struct ChatEvent: Identifiable, Decodable, Hashable {
         return "assistant"
     }
 }
-
-// MARK: - tiny dynamic JSON so unknown payload fields can't break decoding
 
 enum JSONValue: Codable, Hashable {
     case string(String)
@@ -96,10 +118,26 @@ enum JSONValue: Codable, Hashable {
     subscript(key: String) -> JSONValue? { dictionaryValue[key] }
 }
 
-// MARK: - transport
+struct PingResponse: Decodable {
+    let ok: Bool?
+    let authRequired: Bool?
+    let setupRequired: Bool?
+    let authenticated: Bool?
+    let username: String?
+    let desktopOnline: Bool?
+}
+
+struct AuthResult: Decodable {
+    let ok: Bool?
+    let token: String?
+    let username: String?
+    let error: String?
+    let setupRequired: Bool?
+}
 
 struct ThreadsResponse: Decodable {
     let threads: [ChatThread]
+    let desktopOnline: Bool?
 }
 
 struct EventsResponse: Decodable {
@@ -109,5 +147,7 @@ struct EventsResponse: Decodable {
 
 struct SendResult: Decodable {
     let ok: Bool?
+    let threadId: String?
     let errors: [String]?
+    let error: String?
 }

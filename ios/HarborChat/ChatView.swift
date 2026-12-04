@@ -3,13 +3,15 @@ import SwiftUI
 struct ChatView: View {
     @EnvironmentObject private var store: ChatStore
     @State private var draft: String = ""
-    @State private var showAll = false
     @FocusState private var composing: Bool
 
     var body: some View {
         ZStack {
             BloodBackground()
             VStack(spacing: 0) {
+                if let current = store.current {
+                    threadHeaderBar(current)
+                }
                 if let banner = store.banner {
                     BannerView(text: banner)
                 }
@@ -18,6 +20,27 @@ struct ChatView: View {
             }
         }
         .background(Theme.bg)
+    }
+
+    private func threadHeaderBar(_ thread: ChatThread) -> some View {
+        HStack(spacing: 8) {
+            Text(thread.isAntigravity ? "🪐 ANTIGRAVITY" : "⚡ DEEPAI")
+                .font(.system(size: 10, weight: .heavy, design: .monospaced))
+                .foregroundStyle(thread.isAntigravity ? Theme.agy : Theme.red)
+            if let src = thread.sourceName {
+                Text("· \(src.uppercased())")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Theme.dim)
+            }
+            Spacer()
+            Text("\(store.events.count) loaded")
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(Theme.dim)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+        .background(Theme.panel.opacity(0.85))
+        .overlay(HairlineRule(), alignment: .bottom)
     }
 
     private var log: some View {
@@ -40,10 +63,11 @@ struct ChatView: View {
     }
 
     private var composer: some View {
-        VStack(spacing: 0) {
+        let isAgy = store.current?.isAntigravity ?? false
+        return VStack(spacing: 0) {
             HairlineRule()
             HStack(alignment: .bottom, spacing: 8) {
-                TextField("message…", text: $draft, axis: .vertical)
+                TextField(isAgy ? "message Antigravity…" : "message DeepAI…", text: $draft, axis: .vertical)
                     .lineLimit(1...5)
                     .font(.system(size: 14, design: .monospaced))
                     .foregroundStyle(Theme.ink)
@@ -63,22 +87,24 @@ struct ChatView: View {
                         .font(.system(size: 15, weight: .bold))
                         .foregroundStyle(Color.black)
                         .padding(11)
-                        .background(Theme.red)
+                        .background(isAgy ? Theme.agy : Theme.red)
                         .clipShape(Circle())
                 }
                 .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
-                Button {
-                    Task { await store.compact() }
-                } label: {
-                    Text("cmp")
-                        .font(.system(size: 11, weight: .bold, design: .monospaced))
-                        .foregroundStyle(Theme.ink)
-                        .padding(10)
-                        .background(Theme.oxblood)
-                        .clipShape(Circle())
+                if !isAgy {
+                    Button {
+                        Task { await store.compact() }
+                    } label: {
+                        Text("cmp")
+                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .foregroundStyle(Theme.ink)
+                            .padding(10)
+                            .background(Theme.oxblood)
+                            .clipShape(Circle())
+                    }
+                    .accessibilityLabel("Compact context")
                 }
-                .accessibilityLabel("Compact context")
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
@@ -89,10 +115,12 @@ struct ChatView: View {
 
 struct EventRow: View {
     let event: ChatEvent
-    @State private var expanded = false
+    @State private var showThinking = false
+    @State private var showTools = false
+    @State private var expandedPayload = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
                 Image(systemName: Theme.typeIcon(event.kind))
                     .font(.system(size: 9))
@@ -111,17 +139,54 @@ struct EventRow: View {
                 }
                 Spacer(minLength: 0)
             }
+
+            if let thinking = event.thinking {
+                Button(showThinking ? "▾ hide thinking" : "▸ thinking") {
+                    showThinking.toggle()
+                }
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .foregroundStyle(Theme.agy)
+
+                if showThinking {
+                    Text(thinking)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(Theme.dim)
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Theme.panel, in: RoundedRectangle(cornerRadius: 7))
+                }
+            }
+
             if !event.body.isEmpty {
                 Text(event.body)
                     .font(.system(size: 13, design: .monospaced))
                     .foregroundStyle(Theme.tint(event.kind))
                     .textSelection(.enabled)
             }
+
+            let tools = event.toolsList
+            if !tools.isEmpty {
+                Button(showTools ? "▾ hide \(tools.count) tool(s)" : "▸ \(tools.count) tool call(s)") {
+                    showTools.toggle()
+                }
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .foregroundStyle(Color(red: 0.624, green: 0.831, blue: 1.0))
+
+                if showTools {
+                    Text(tools.joined(separator: "\n"))
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(Color(red: 0.624, green: 0.831, blue: 1.0))
+                        .padding(7)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Theme.panel, in: RoundedRectangle(cornerRadius: 6))
+                }
+            }
+
             if let detail = event.detail {
-                Button(expanded ? "hide payload" : "payload") { expanded.toggle() }
+                Button(expandedPayload ? "hide payload" : "payload") { expandedPayload.toggle() }
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(Theme.dim)
-                if expanded {
+                if expandedPayload {
                     Text(detail)
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(Theme.dim)

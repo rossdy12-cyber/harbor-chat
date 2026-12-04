@@ -2,192 +2,307 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1">
-<meta name="theme-color" content="#0a0505">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<title>Harbor Chat</title>
+<title>Harbor · DeepAI &amp; Antigravity</title>
 <style>
-  :root{--bg:#0a0505;--panel:#140a0a;--line:#331717;--ink:#f0dcd8;--dim:#a08080;
-        --red:#d7263d;--red2:#8b0000;--ok:#3ddc84;--warn:#ffc65c;--err:#ff5c5c}
-  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-  html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);
-    font:13px/1.45 ui-monospace,"SF Mono",Menlo,monospace;overscroll-behavior:none}
-  body{display:flex;flex-direction:column;padding-top:env(safe-area-inset-top)}
-  header{display:flex;align-items:center;gap:8px;padding:8px 10px;background:var(--panel);
-    border-bottom:1px solid var(--line);position:sticky;top:0;z-index:5}
-  header h1{font-size:13px;margin:0;font-weight:600;letter-spacing:.08em;color:var(--red);flex:1;
-    white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .pill{font-size:10px;padding:2px 7px;border-radius:99px;border:1px solid var(--line);color:var(--dim)}
-  .pill.live{color:#000;background:var(--ok);border-color:var(--ok)}
-  .pill.err{color:#000;background:var(--err);border-color:var(--err)}
-  button{font:inherit;background:transparent;color:var(--ink);border:1px solid var(--line);
-    border-radius:8px;padding:6px 10px}
-  button:active{background:var(--line)}
-  main{flex:1;display:flex;min-height:0}
-  #side{width:min(78vw,300px);border-right:1px solid var(--line);overflow:auto;
-    background:var(--panel);flex:0 0 auto}
-  #side.hidden{display:none}
-  .thr{padding:9px 10px;border-bottom:1px solid var(--line);cursor:pointer}
-  .thr.on{background:#20100f;border-left:3px solid var(--red)}
-  .thr .t{color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .thr .m{color:var(--dim);font-size:10.5px;margin-top:2px;display:flex;gap:8px}
-  .thr .m .src{color:var(--red);opacity:.75}
-  #log{flex:1;overflow:auto;padding:8px 10px 96px;scroll-behavior:smooth}
-  .ev{border-bottom:1px solid #1c0f0f;padding:4px 0}
-  .ev .h{display:flex;gap:6px;align-items:baseline;color:var(--dim);font-size:10.5px}
-  .ev .ty{color:#c98b8b}
-  .ev .tx{white-space:pre-wrap;word-break:break-word;margin-top:2px}
-  .ev.msg .tx{color:var(--ink)}
-  .ev.user .tx{color:#ffd9a0}
-  .ev.err .tx{color:var(--err)}
-  .ev.tool .tx{color:#9fd4ff}
-  .ev details summary{cursor:pointer;color:#7a5c5c;font-size:10.5px;margin-top:2px}
-  .ev pre{margin:4px 0 0;padding:6px;background:#120808;border-radius:6px;overflow:auto;
-    font-size:10.5px;color:#b99}
-  footer{position:fixed;left:0;right:0;bottom:0;padding:8px 10px calc(8px + env(safe-area-inset-bottom));
-    background:var(--panel);border-top:1px solid var(--line);display:flex;gap:6px;align-items:flex-end}
-  footer textarea{flex:1;resize:none;height:38px;background:#0f0707;color:var(--ink);
-    border:1px solid var(--line);border-radius:8px;padding:8px;font:inherit}
-  #jump{color:var(--red);font-size:10.5px;padding:2px 0 6px;display:none}
-  #banner{display:none;background:#2a0d0d;color:#ffb3b3;border-bottom:1px solid #4a1313;
-    padding:6px 10px;font-size:11px}
+  :root {
+    --bg: #0a0505; --panel: #140a0a; --line: #331717; --ink: #f0dcd8;
+    --dim: #a08080; --red: #d7263d; --ox: #8b0000; --agy: #9d7bff;
+    --ok: #3ddc84; --warn: #ffc65c; --err: #ff5c5c;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    height: 100dvh; display: flex; flex-direction: column; overflow: hidden;
+  }
+  header {
+    display: flex; align-items: center; gap: 8px; padding: 10px 12px;
+    background: var(--panel); border-bottom: 1px solid var(--line);
+  }
+  header button, .btn {
+    background: #221010; color: var(--ink); border: 1px solid var(--line);
+    border-radius: 8px; padding: 6px 10px; font: inherit; cursor: pointer;
+  }
+  .btn-red { background: var(--red); color: #000; font-weight: 700; border: none; }
+  .pill { font-size: 10px; padding: 2px 8px; border-radius: 99px; font-weight: 700; color: #000; }
+  .pill.ok { background: var(--ok); }
+  .pill.err { background: var(--err); }
+  .pill.warn { background: var(--warn); }
+  .badge-agy { color: var(--agy); font-weight: 700; }
+  .badge-dai { color: var(--red); font-weight: 700; }
+  #log { flex: 1; overflow-y: auto; padding: 8px 12px; }
+  .ev { padding: 7px 0; border-bottom: 1px solid var(--line); white-space: pre-wrap; word-break: break-word; }
+  .ev .meta { font-size: 10px; color: var(--dim); margin-bottom: 3px; }
+  .ev.user .txt { color: #ffd9a0; }
+  .ev.assistant .txt { color: var(--ink); }
+  .ev.error .txt { color: var(--err); }
+  details { margin-top: 4px; color: var(--dim); font-size: 11px; }
+  footer {
+    display: flex; gap: 8px; padding: 8px 10px; background: var(--panel);
+    border-top: 1px solid var(--line);
+  }
+  footer textarea {
+    flex: 1; resize: none; background: #0d0606; color: var(--ink);
+    border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; font: inherit;
+  }
+  .modal {
+    position: fixed; inset: 0; background: rgba(6,2,2,0.92);
+    display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 30;
+  }
+  .card {
+    width: 100%; max-width: 430px; max-height: 88dvh; overflow-y: auto;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 18px;
+  }
+  .card h2 { margin: 0 0 10px; font-family: Georgia, serif; font-size: 18px; }
+  .card input, .card select, .card textarea {
+    width: 100%; margin: 5px 0 10px; padding: 9px 10px; border-radius: 8px;
+    border: 1px solid var(--line); background: #0a0505; color: var(--ink); font: inherit;
+  }
+  .trow { padding: 9px 8px; border-bottom: 1px solid var(--line); cursor: pointer; }
+  .trow:hover { background: rgba(139,0,0,0.22); }
+  .tabs { display: flex; gap: 6px; margin-bottom: 10px; }
+  .tabs button.active { background: var(--red); color: #000; font-weight: 700; }
+  .hidden { display: none !important; }
 </style>
 </head>
 <body>
 <header>
-  <button id="menu" aria-label="threads">☰</button>
-  <h1 id="title">Harbor Chat</h1>
-  <span class="pill" id="state">…</span>
-  <button id="kinds">log: msg</button>
-  <button id="compact">compact</button>
+  <button onclick="openDrawer()">☰ Chats</button>
+  <button onclick="openNew()">+ New</button>
+  <div id="title" style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:700">Harbor</div>
+  <span id="statePill" class="pill warn">connecting</span>
+  <button onclick="logout()" title="Sign Out">⎋</button>
 </header>
-<div id="banner"></div>
-<main>
-  <div id="side"><div id="threads"></div></div>
-  <div id="log"><div id="jump">↓ jump to latest</div></div>
-</main>
+
+<div id="log"></div>
+
 <footer>
-  <textarea id="text" placeholder="message…" rows="1"></textarea>
-  <button id="send">send</button>
+  <textarea id="draft" rows="2" placeholder="Message DeepAI or Antigravity…"></textarea>
+  <button class="btn-red" onclick="sendMsg()">↑</button>
+  <button class="btn" onclick="compactThread()">cmp</button>
 </footer>
 
+<!-- Auth Modal -->
+<div id="authModal" class="modal hidden">
+  <div class="card">
+    <h2 id="authTitle">Sign In to Harbor</h2>
+    <div id="authErr" style="color:var(--err);margin-bottom:8px;font-size:12px"></div>
+    <div id="setupFields" class="hidden">
+      <label>6-Digit Setup Code</label>
+      <input id="setupPin" inputmode="numeric" placeholder="6-digit code">
+    </div>
+    <label>Username</label>
+    <input id="authUser" autocomplete="username" placeholder="Username">
+    <label>Password</label>
+    <input id="authPass" type="password" autocomplete="current-password" placeholder="Password">
+    <button class="btn-red" style="width:100%;padding:10px;border-radius:9px;margin-top:6px" onclick="submitAuth()">Unlock Harbor</button>
+  </div>
+</div>
+
+<!-- Threads Drawer -->
+<div id="drawerModal" class="modal hidden" onclick="if(event.target===this)this.classList.add('hidden')">
+  <div class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+      <h2>Conversations</h2>
+      <button class="btn" onclick="document.getElementById('drawerModal').classList.add('hidden')">Close</button>
+    </div>
+    <div class="tabs">
+      <button id="fAll" class="active" onclick="setFilter('all')">All</button>
+      <button id="fAgy" onclick="setFilter('antigravity')">🪐 Antigravity</button>
+      <button id="fDai" onclick="setFilter('deepai')">⚡ DeepAI</button>
+    </div>
+    <div id="threadList"></div>
+  </div>
+</div>
+
+<!-- New Chat Modal -->
+<div id="newModal" class="modal hidden" onclick="if(event.target===this)this.classList.add('hidden')">
+  <div class="card">
+    <h2>Start New Conversation</h2>
+    <label>Agent Engine</label>
+    <select id="newTarget">
+      <option value="desktop-antigravity">🪐 Antigravity · Desktop PC</option>
+      <option value="truenas-antigravity">🪐 Antigravity · TrueNAS 24/7 Ops</option>
+      <option value="truenas-deepai">⚡ DeepAI · TrueNAS 24/7 Agent</option>
+    </select>
+    <label>Model (Antigravity Desktop)</label>
+    <select id="newModel">
+      <option value="pro">Pro (Default)</option>
+      <option value="flash">Flash (Fast)</option>
+    </select>
+    <label>Opening Prompt</label>
+    <textarea id="newPrompt" rows="4" placeholder="What should the agent build or investigate?"></textarea>
+    <div style="display:flex;gap:8px">
+      <button class="btn" style="flex:1" onclick="document.getElementById('newModal').classList.add('hidden')">Cancel</button>
+      <button class="btn-red" style="flex:1" onclick="submitNew()">Launch</button>
+    </div>
+  </div>
+</div>
+
 <script>
-const $ = s => document.querySelector(s);
-let thread = localStorage.getItem("hc.thread") || null;
-let seen = Number(localStorage.getItem("hc.seen." + thread) || 0);
-let timer = null, pinned = true, failures = 0;
-let kinds = localStorage.getItem("hc.kinds") || "msg";
+const API = location.pathname.startsWith('/harbor') ? '/harbor' : '';
+let token = localStorage.getItem('harbor.token') || '';
+let setupMode = false;
+let threads = [];
+let curThread = localStorage.getItem('harbor.thread') || '';
+let lastSeq = 0;
+let engineFilter = 'all';
 
-const fmt = t => new Date(t).toLocaleTimeString([], {hour:"2-digit", minute:"2-digit", second:"2-digit"});
+function hdrs() {
+  const h = { 'Content-Type': 'application/json' };
+  if (token) h['Authorization'] = 'Bearer ' + token;
+  return h;
+}
 
-function setState(txt, cls=""){ const s=$("#state"); s.textContent=txt; s.className="pill " + cls; }
+async function api(path, opts = {}) {
+  const r = await fetch(API + path, { ...opts, headers: { ...hdrs(), ...(opts.headers || {}) } });
+  if (r.status === 401) { showAuth(); throw new Error('unauthorised'); }
+  return r.json();
+}
 
-async function getJSON(u){ const r = await fetch(u, {cache:"no-store"}); if(!r.ok) throw new Error(r.status); return r.json(); }
-async function postJSON(u, b){ const r = await fetch(u, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(b)}); return r.json(); }
+async function showAuth() {
+  const st = await fetch(API + '/api/auth/status', { headers: hdrs() }).then(r => r.json()).catch(() => ({}));
+  setupMode = !!st.setupRequired;
+  document.getElementById('authTitle').textContent = setupMode ? 'Create Harbor Owner Login' : 'Sign In to Harbor';
+  document.getElementById('setupFields').classList.toggle('hidden', !setupMode);
+  document.getElementById('authModal').classList.remove('hidden');
+}
 
-async function loadThreads(){
-  try{
-    const d = await getJSON("/api/threads");
-    const box = $("#threads"); box.innerHTML = "";
-    d.threads.forEach(t => {
-      const el = document.createElement("div");
-      el.className = "thr" + (t.id === thread ? " on" : "");
-      el.innerHTML = `<div class="t">${escapeHtml(t.title)}</div>
-        <div class="m"><span class="src">${escapeHtml(t.sourceName || t.source || "local")}</span>
-        <span>${t.events} ev</span><span>${t.lastAt ? fmt(t.lastAt) : ""}</span>
-        <span>${t.lastRole || ""}</span></div>`;
-      el.onclick = () => { thread = t.id; localStorage.setItem("hc.thread", thread);
-        seen = Number(localStorage.getItem("hc.seen." + thread) || 0);
-        $("#title").textContent = t.title; render([]); $("#log").innerHTML = "";
-        $("#side").classList.add("hidden"); poll(); };
-      box.appendChild(el);
-    });
-    if(!thread && d.threads[0]){ thread = d.threads[0].id; localStorage.setItem("hc.thread", thread); }
-    const cur = d.threads.find(t => t.id === thread);
-    if(cur) $("#title").textContent = cur.title;
-    setState("live", "live"); failures = 0; $("#banner").style.display = "none";
-  }catch(e){
-    failures++; setState("offline", "err");
-    $("#banner").style.display = "block";
-    $("#banner").textContent = `bridge unreachable (${e.message}) — showing cached log; retrying`;
+async function submitAuth() {
+  const username = document.getElementById('authUser').value.trim();
+  const password = document.getElementById('authPass').value;
+  const setupPin = document.getElementById('setupPin').value.trim();
+  const ep = setupMode ? '/api/auth/setup' : '/api/auth/login';
+  const r = await fetch(API + ep, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password, setupPin })
+  }).then(x => x.json());
+  if (!r.ok) { document.getElementById('authErr').textContent = r.error || 'Sign-in failed'; return; }
+  token = r.token;
+  localStorage.setItem('harbor.token', token);
+  document.getElementById('authModal').classList.add('hidden');
+  bootstrap();
+}
+
+function logout() {
+  token = '';
+  localStorage.removeItem('harbor.token');
+  showAuth();
+}
+
+function setFilter(f) {
+  engineFilter = f;
+  document.getElementById('fAll').className = f === 'all' ? 'active' : '';
+  document.getElementById('fAgy').className = f === 'antigravity' ? 'active' : '';
+  document.getElementById('fDai').className = f === 'deepai' ? 'active' : '';
+  renderThreads();
+}
+
+function renderThreads() {
+  const el = document.getElementById('threadList');
+  const list = threads.filter(t => engineFilter === 'all' || (t.engine || 'deepai') === engineFilter);
+  el.innerHTML = list.map(t => {
+    const isAgy = (t.engine || '').includes('antigravity');
+    const badge = isAgy ? '<span class="badge-agy">🪐 AGY</span>' : '<span class="badge-dai">⚡ DAI</span>';
+    return `<div class="trow" onclick="selectThread('${t.id.replace(/'/g,"\\'")}')">
+      <div style="font-weight:700">${esc(t.title)}</div>
+      <div style="font-size:10px;color:var(--dim)">${badge} · ${esc(t.sourceName || '')} · ${t.events} ev</div>
+      <div style="font-size:11px;color:var(--dim)">${esc(t.preview || '')}</div>
+    </div>`;
+  }).join('');
+}
+
+function esc(s) { const d = document.createElement('div'); d.textContent = s || ''; return d.innerHTML; }
+
+async function openDrawer() {
+  await loadThreads();
+  document.getElementById('drawerModal').classList.remove('hidden');
+}
+
+function openNew() { document.getElementById('newModal').classList.remove('hidden'); }
+
+async function submitNew() {
+  const target = document.getElementById('newTarget').value;
+  const model = document.getElementById('newModel').value;
+  const text = document.getElementById('newPrompt').value.trim();
+  if (!text) return;
+  const r = await api('/api/new', { method: 'POST', body: JSON.stringify({ target, model, text }) });
+  document.getElementById('newModal').classList.add('hidden');
+  document.getElementById('newPrompt').value = '';
+  await loadThreads();
+  if (r.threadId) selectThread(r.threadId);
+}
+
+async function loadThreads() {
+  const r = await api('/api/threads');
+  threads = r.threads || [];
+  renderThreads();
+  if (!curThread && threads.length) selectThread(threads[0].id);
+}
+
+function selectThread(id) {
+  curThread = id;
+  localStorage.setItem('harbor.thread', id);
+  lastSeq = 0;
+  document.getElementById('log').innerHTML = '';
+  const t = threads.find(x => x.id === id);
+  document.getElementById('title').textContent = t ? t.title : id;
+  document.getElementById('drawerModal').classList.add('hidden');
+  poll();
+}
+
+async function poll() {
+  if (!curThread || !token) return;
+  try {
+    const r = await api(`/api/threads/${encodeURIComponent(curThread)}/events?after=${lastSeq}&kinds=msg`);
+    const pill = document.getElementById('statePill');
+    pill.textContent = 'live'; pill.className = 'pill ok';
+    const log = document.getElementById('log');
+    for (const ev of (r.events || [])) {
+      lastSeq = Math.max(lastSeq, ev.seq);
+      const p = ev.payload || {};
+      const role = p.role === 'user' ? 'user' : (p.error ? 'error' : 'assistant');
+      const txt = p.text || p.message || p.summary || p.status || '';
+      const think = p.thinking ? `<details><summary>thinking</summary>${esc(p.thinking)}</details>` : '';
+      const tools = Array.isArray(p.tools) && p.tools.length ? `<details><summary>${p.tools.length} tool(s)</summary>${esc(p.tools.join('\n'))}</details>` : '';
+      const div = document.createElement('div');
+      div.className = 'ev ' + role;
+      div.innerHTML = `<div class="meta">${esc((ev.at || '').slice(11, 19))} · ${esc(ev.type)}${p.streaming ? ' · streaming…' : ''}</div><div class="txt">${esc(txt)}</div>${think}${tools}`;
+      log.appendChild(div);
+      log.scrollTop = log.scrollHeight;
+    }
+  } catch (e) {
+    const pill = document.getElementById('statePill');
+    pill.textContent = 'offline'; pill.className = 'pill err';
   }
 }
 
-function escapeHtml(s){ return (s||"").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
-
-function classify(type, p){
-  if(p && p.role === "user") return "user";
-  if(/error|fail/i.test(type) || (p && p.error)) return "err";
-  if(/tool|command|bash|shell|patch|write|read/i.test(type)) return "tool";
-  return "msg";
+async function sendMsg() {
+  const box = document.getElementById('draft');
+  const text = box.value.trim();
+  if (!text || !curThread) return;
+  box.value = '';
+  await api('/api/send', { method: 'POST', body: JSON.stringify({ thread: curThread, text }) });
+  setTimeout(poll, 400);
 }
 
-function render(evs){
-  const log = $("#log");
-  for(const e of evs){
-    const p = e.payload || {};
-    const text = p.text || p.message || p.summary || p.title || "";
-    const div = document.createElement("div");
-    div.className = "ev " + classify(e.type, p);
-    const body = text ? `<div class="tx">${escapeHtml(String(text))}</div>` : "";
-    const rest = Object.keys(p).filter(k => !["text","message","summary","title","role","streaming"].includes(k));
-    const detail = rest.length && !text
-      ? `<details><summary>${escapeHtml(e.type)}</summary><pre>${escapeHtml(JSON.stringify(p,null,1))}</pre></details>`
-      : "";
-    div.innerHTML = `<div class="h"><span>${fmt(e.at)}</span><span class="ty">${escapeHtml(e.type)}</span>
-      ${p.streaming ? '<span style="color:var(--warn)">streaming…</span>' : ""}</div>${body}${detail}`;
-    log.appendChild(div);
-    if(e.seq > seen){ seen = e.seq; localStorage.setItem("hc.seen." + thread, seen); }
-  }
-  if(pinned) requestAnimationFrame(() => log.scrollTop = log.scrollHeight);
+async function compactThread() {
+  if (!curThread) return;
+  await api('/api/compact', { method: 'POST', body: JSON.stringify({ thread: curThread }) });
 }
 
-async function poll(){
-  clearTimeout(timer);
-  if(!thread){ timer = setTimeout(poll, 2500); await loadThreads(); return; }
-  try{
-    const d = await getJSON(`/api/threads/${thread}/events?after=${seen}&kinds=${kinds}`);
-    if(d.events.length) render(d.events);
-    setState(d.events.length ? "live" : "idle", "live");
-    failures = 0;
-  }catch(e){
-    failures++; setState("offline", "err");
-  }
-  timer = setTimeout(poll, failures ? 6000 : 1500);
+async function bootstrap() {
+  const st = await fetch(API + '/api/auth/status', { headers: hdrs() }).then(r => r.json()).catch(() => ({}));
+  if (st.authRequired && !st.authenticated) { showAuth(); return; }
+  await loadThreads();
+  poll();
 }
 
-$("#log").addEventListener("scroll", () => {
-  const l = $("#log"); pinned = l.scrollHeight - l.scrollTop - l.clientHeight < 60;
-  $("#jump").style.display = pinned ? "none" : "block";
-});
-$("#jump").onclick = () => { pinned = true; $("#log").scrollTop = $("#log").scrollHeight; };
-$("#menu").onclick = () => { $("#side").classList.toggle("hidden"); loadThreads(); };
-$("#send").onclick = async () => {
-  const t = $("#text").value.trim(); if(!t || !thread) return;
-  $("#text").value = ""; setState("sending…");
-  const r = await postJSON("/api/send", {thread, text:t});
-  if(!r.ok){ setState("send failed", "err"); $("#banner").style.display="block";
-    $("#banner").textContent = "send failed: " + JSON.stringify(r.errors || r); }
-  await poll();
-};
-$("#compact").onclick = async () => {
-  if(!thread) return; setState("compacting…", "warn");
-  const r = await postJSON("/api/compact", {thread});
-  if(!r.ok){ setState("compact failed", "err"); }
-  await poll();
-};
-$("#kinds").textContent = "log: " + kinds;
-$("#kinds").onclick = () => {
-  kinds = kinds === "msg" ? "all" : "msg";
-  localStorage.setItem("hc.kinds", kinds);
-  $("#kinds").textContent = "log: " + kinds;
-  seen = 0; $("#log").innerHTML = ""; poll();
-};
-if(window.innerWidth > 700) $("#side").classList.remove("hidden");
-loadThreads().then(poll);
-setInterval(() => { if(document.visibilityState === "visible") loadThreads(); }, 15000);
-document.addEventListener("visibilitychange", () => { if(document.visibilityState === "visible") poll(); });
+setInterval(() => { if (token && curThread) poll(); }, 2000);
+bootstrap();
 </script>
 </body>
 </html>

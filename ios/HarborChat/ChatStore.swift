@@ -1,87 +1,308 @@
 import Foundation
+import Security
 import SwiftUI
 
-/// Polls the bridge, keeps the log, and survives being backgrounded by remembering
-/// the last sequence it saw per thread (the same cursor idea as the web client).
+enum HarborKeychain {
+    private static let service = "com.harbor.chat.auth.v2"
+    private static let account = "bearerToken"
+    private static let fallbackKey = "harbor.fallbackToken.v2"
+
+    static func loadToken() -> String {
+        let q: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var ref: CFTypeRef?
+        if SecItemCopyMatching(q as CFDictionary, &ref) == errSecSuccess,
+           let data = ref as? Data,
+           let s = String(data: data, encoding: .utf8), !s.isEmpty {
+            return s
+        }
+        return UserDefaults.standard.string(forKey: fallbackKey) ?? ""
+    }
+
+    static func saveToken(_ token: String) {
+        UserDefaults.standard.set(token, forKey: fallbackKey)
+        let q: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        SecItemDelete(q as CFDictionary)
+        guard !token.isEmpty, let data = token.data(using: .utf8) else { return }
+        var add = q
+        add[kSecValueData as String] = data
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        SecItemAdd(add as CFDictionary, nil)
+    }
+
+    static func clear() {
+        UserDefaults.standard.removeObject(forKey: fallbackKey)
+        let q: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        SecItemDelete(q as CFDictionary)
+    }
+}
+
 @MainActor
 final class ChatStore: ObservableObject {
     enum State { case live, idle, offline, sending }
+    enum AuthState: Equatable {
+        case checking
+        case needsSetup
+        case needsLogin
+        case authenticated(String)
+    }
 
     @Published private(set) var threads: [ChatThread] = []
     @Published private(set) var events: [ChatEvent] = []
     @Published private(set) var state: State = .idle
+    @Published private(set) var authState: AuthState = .checking
+    @Published var authError: String?
+    @Published var isSubmittingAuth = false
+    @Published var desktopOnline: Bool = true
     @Published var currentThreadID: String?
+    @Published var engineFilter: EngineFilter = .all
     @Published var banner: String?
 
-    /// where the bridge answers; resolved at launch from the candidates below
-    @AppStorage("bridgeBase") var base: String = ""
+    @AppStorage("harborBaseV2") var base: String = ""
+    @AppStorage("harborUsername") var savedUsername: String = ""
     @AppStorage("kinds") var kinds: String = "msg"
 
+    private var authToken: String = HarborKeychain.loadToken()
     private var lastSeq: Int = 0
     private var pollTask: Task<Void, Never>?
+
     private let session: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 8
+        cfg.timeoutIntervalForRequest = 14
+        cfg.timeoutIntervalForResource = 25
         cfg.waitsForConnectivity = false
         return URLSession(configuration: cfg)
     }()
 
-    var current: ChatThread? { threads.first { $0.id == currentThreadID } }
-
-    /// Cheap to try in order: MagicDNS first (survives a changed tailnet IP), then the literal
-    /// address, then the LAN address for when the phone is on the same wifi without Tailscale.
-    static let candidates = [
-        // literals first: BloodMesh hands the phone DNS 100.100.100.100 with search domain
-        // mesh.internal, which is headscale's resolver, not a BloodMesh service - so names are
-        // hit and miss. IPs always work when the route does.
-        "http://100.64.0.3:8787",
-        "http://192.168.1.10:8787",
-        "http://desktop-81e1rf4.mesh.internal:8787",
-    ]
-
-    /// Pick the first base that answers /api/ping, so one dead route doesn't brick the app.
-    func resolveBase() async {
-        if !base.isEmpty, await pings(base) { return }
-        for candidate in Self.candidates {
-            if await pings(candidate) {
-                base = candidate
-                return
-            }
-        }
-    }
-
-    private func pings(_ candidate: String) async -> Bool {
-        guard let url = URL(string: candidate + "/api/ping") else { return false }
-        // the first request to a cold bridge can take a few seconds (db page-in), so give it
-        // room and one retry rather than writing a machine off as asleep
-        for attempt in 0..<2 {
-            var req = URLRequest(url: url)
-            req.timeoutInterval = 6
-            if let (_, resp) = try? await session.data(for: req),
-               let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
-                return true
-            }
-            if attempt == 0 { try? await Task.sleep(nanoseconds: 400_000_000) }
-        }
+    var isAuthenticated: Bool {
+        if case .authenticated = authState { return true }
         return false
     }
 
-    // MARK: lifecycle
+    var currentUsername: String {
+        if case .authenticated(let u) = authState { return u }
+        return savedUsername
+    }
+
+    var current: ChatThread? { threads.first { $0.id == currentThreadID } }
+
+    var filteredThreads: [ChatThread] {
+        switch engineFilter {
+        case .all:
+            return threads
+        case .antigravity:
+            return threads.filter { $0.isAntigravity }
+        case .deepai:
+            return threads.filter { !$0.isAntigravity }
+        }
+    }
+
+    static let candidates = [
+        "https://navidrome.nas-server.co.uk/harbor",
+        "https://hs.nas-server.co.uk/harbor",
+        "http://100.64.0.4:18790",
+        "http://100.64.0.3:8787",
+        "http://192.168.1.10:8787",
+    ]
+
+    // MARK: Discovery & Auth
+
+    func resolveBase() async -> PingResponse? {
+        let cleanSaved = base.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanSaved.isEmpty, let res = await probe(cleanSaved) {
+            return res
+        }
+        for candidate in Self.candidates {
+            if let res = await probe(candidate) {
+                base = candidate
+                return res
+            }
+        }
+        return nil
+    }
+
+    private func probe(_ candidate: String) async -> PingResponse? {
+        let trimmed = candidate.hasSuffix("/") ? String(candidate.dropLast()) : candidate
+        guard let url = URL(string: trimmed + "/api/ping") else { return nil }
+        for attempt in 0..<2 {
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 6
+            if !authToken.isEmpty {
+                req.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
+            }
+            if let (data, resp) = try? await session.data(for: req),
+               let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+               let decoded = try? JSONDecoder().decode(PingResponse.self, from: data) {
+                return decoded
+            }
+            if attempt == 0 { try? await Task.sleep(nanoseconds: 350_000_000) }
+        }
+        return nil
+    }
 
     func bootstrap() async {
-        await resolveBase()
+        authError = nil
+        guard let ping = await resolveBase() else {
+            state = .offline
+            if !authToken.isEmpty {
+                authState = .authenticated(savedUsername.isEmpty ? "ross" : savedUsername)
+                banner = "Bridge unreachable — check internet or Wi-Fi connection."
+                startPolling()
+            } else {
+                authState = .needsLogin
+                authError = "Cannot reach Harbor Hub (https://navidrome.nas-server.co.uk/harbor)."
+            }
+            return
+        }
+
+        desktopOnline = ping.desktopOnline ?? true
+        let authReq = ping.authRequired ?? true
+        if !authReq {
+            authState = .authenticated(savedUsername.isEmpty ? "Owner" : savedUsername)
+            await enterAuthenticatedSession()
+            return
+        }
+
+        if ping.setupRequired == true {
+            authState = .needsSetup
+            return
+        }
+
+        if ping.authenticated == true {
+            let uname = (ping.username?.isEmpty == false) ? ping.username! : (savedUsername.isEmpty ? "Owner" : savedUsername)
+            savedUsername = uname
+            authState = .authenticated(uname)
+            await enterAuthenticatedSession()
+        } else {
+            authState = .needsLogin
+        }
+    }
+
+    private func enterAuthenticatedSession() async {
         await loadThreads()
-        if currentThreadID == nil { currentThreadID = threads.first?.id }
-        lastSeq = Int(UserDefaults.standard.integer(forKey: "seq.\(currentThreadID ?? "-")"))
+        if currentThreadID == nil || !threads.contains(where: { $0.id == currentThreadID }) {
+            currentThreadID = threads.first?.id
+        }
+        lastSeq = 0
+        events = []
+        await poll()
         startPolling()
     }
+
+    func setupAccount(pin: String, username: String, password: String) async {
+        authError = nil
+        isSubmittingAuth = true
+        defer { isSubmittingAuth = false }
+        if base.isEmpty { _ = await resolveBase() }
+        do {
+            let res: AuthResult = try await postUnchecked("/api/auth/setup", [
+                "setupPin": pin.trimmingCharacters(in: .whitespacesAndNewlines),
+                "username": username.trimmingCharacters(in: .whitespacesAndNewlines),
+                "password": password,
+            ])
+            guard res.ok == true, let tok = res.token, !tok.isEmpty else {
+                authError = res.error ?? "Setup failed."
+                return
+            }
+            authToken = tok
+            HarborKeychain.saveToken(tok)
+            let uname = res.username ?? username
+            savedUsername = uname
+            authState = .authenticated(uname)
+            await enterAuthenticatedSession()
+        } catch {
+            authError = "Setup error: \(error.localizedDescription)"
+        }
+    }
+
+    func login(username: String, password: String) async {
+        authError = nil
+        isSubmittingAuth = true
+        defer { isSubmittingAuth = false }
+        if base.isEmpty { _ = await resolveBase() }
+        do {
+            let res: AuthResult = try await postUnchecked("/api/auth/login", [
+                "username": username.trimmingCharacters(in: .whitespacesAndNewlines),
+                "password": password,
+            ])
+            if res.setupRequired == true {
+                authState = .needsSetup
+                authError = "Enter your 6-digit Setup Code to create your login first."
+                return
+            }
+            guard res.ok == true, let tok = res.token, !tok.isEmpty else {
+                authError = res.error ?? "Invalid username or password."
+                return
+            }
+            authToken = tok
+            HarborKeychain.saveToken(tok)
+            let uname = res.username ?? username
+            savedUsername = uname
+            authState = .authenticated(uname)
+            await enterAuthenticatedSession()
+        } catch {
+            authError = "Login error: \(error.localizedDescription)"
+        }
+    }
+
+    func changePassword(currentPassword: String, newUsername: String, newPassword: String) async -> String? {
+        do {
+            let res: AuthResult = try await postUnchecked("/api/auth/change-password", [
+                "currentPassword": currentPassword,
+                "newUsername": newUsername.trimmingCharacters(in: .whitespacesAndNewlines),
+                "newPassword": newPassword,
+            ])
+            guard res.ok == true, let tok = res.token, !tok.isEmpty else {
+                return res.error ?? "Could not update password."
+            }
+            authToken = tok
+            HarborKeychain.saveToken(tok)
+            let uname = res.username ?? newUsername
+            savedUsername = uname
+            authState = .authenticated(uname)
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    func logout() {
+        stopPolling()
+        authToken = ""
+        HarborKeychain.clear()
+        threads = []
+        events = []
+        currentThreadID = nil
+        authError = nil
+        authState = .needsLogin
+    }
+
+    // MARK: Polling & Threads
 
     func startPolling() {
         pollTask?.cancel()
         pollTask = Task { [weak self] in
+            var tick = 0
             while !Task.isCancelled {
                 await self?.poll()
-                let delay: UInt64 = self?.state == .offline ? 6_000_000_000 : 1_500_000_000
+                tick += 1
+                if tick % 4 == 0 {
+                    await self?.loadThreads()
+                }
+                let delay: UInt64 = self?.state == .offline ? 5_000_000_000 : 1_800_000_000
                 try? await Task.sleep(nanoseconds: delay)
             }
         }
@@ -89,32 +310,35 @@ final class ChatStore: ObservableObject {
 
     func stopPolling() { pollTask?.cancel() }
 
-    // MARK: data
-
     func loadThreads() async {
+        guard isAuthenticated else { return }
         do {
             let res: ThreadsResponse = try await get("/api/threads")
             threads = res.threads
+            if let desk = res.desktopOnline { desktopOnline = desk }
             if state == .offline { state = .idle }
             banner = nil
+        } catch AuthError.unauthorised {
+            handleUnauthorised()
         } catch {
             state = .offline
-            banner = "bridge unreachable — showing cached log (\(error.localizedDescription))"
+            banner = "Reconnecting to Harbor Hub… (\(error.localizedDescription))"
         }
     }
 
     func select(_ id: String) {
         guard id != currentThreadID else { return }
         currentThreadID = id
-        lastSeq = Int(UserDefaults.standard.integer(forKey: "seq.\(id)"))
+        lastSeq = 0
         events = []
-        Task { await loadThreads(); await poll() }
+        Task { await poll() }
     }
 
     func poll() async {
-        guard let id = currentThreadID else { return }
+        guard isAuthenticated, let id = currentThreadID else { return }
+        let encoded = Self.encodeSegment(id)
         do {
-            let res: EventsResponse = try await get("/api/threads/\(id)/events?after=\(lastSeq)&kinds=\(kinds)")
+            let res: EventsResponse = try await get("/api/threads/\(encoded)/events?after=\(lastSeq)&kinds=\(kinds)")
             if !res.events.isEmpty {
                 merge(res.events)
                 state = .live
@@ -122,10 +346,12 @@ final class ChatStore: ObservableObject {
                 state = .idle
             }
             banner = nil
+        } catch AuthError.unauthorised {
+            handleUnauthorised()
         } catch {
             state = .offline
-            banner = "offline — last seen \(lastSeq) (\(error.localizedDescription))"
-            await resolveBase()
+            banner = "Connection interrupted — re-resolving Harbor endpoint…"
+            _ = await resolveBase()
         }
     }
 
@@ -136,21 +362,28 @@ final class ChatStore: ObservableObject {
         events = Array(merged.suffix(400))
         if let maxSeq = events.last?.seq {
             lastSeq = maxSeq
-            UserDefaults.standard.set(maxSeq, forKey: "seq.\(currentThreadID ?? "-")")
         }
     }
 
-    // MARK: actions
+    // MARK: Actions
 
     func send(_ text: String) async {
-        guard let id = currentThreadID, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let id = currentThreadID, !trimmed.isEmpty else { return }
         state = .sending
         do {
-            let _: SendResult = try await post("/api/send", ["thread": id, "text": text])
+            let res: SendResult = try await post("/api/send", ["thread": id, "text": trimmed])
+            if res.ok == false {
+                let errMsg = res.errors?.joined(separator: "; ") ?? res.error ?? "Send rejected"
+                banner = "Send error: \(errMsg)"
+            }
+            try? await Task.sleep(nanoseconds: 350_000_000)
             await poll()
+        } catch AuthError.unauthorised {
+            handleUnauthorised()
         } catch {
             state = .offline
-            banner = "send failed: \(error.localizedDescription)"
+            banner = "Send failed: \(error.localizedDescription)"
         }
     }
 
@@ -160,37 +393,105 @@ final class ChatStore: ObservableObject {
         do {
             let _: SendResult = try await post("/api/compact", ["thread": id])
             await poll()
+        } catch AuthError.unauthorised {
+            handleUnauthorised()
         } catch {
             state = .offline
-            banner = "compact failed: \(error.localizedDescription)"
+            banner = "Compact failed: \(error.localizedDescription)"
         }
     }
 
-    // MARK: http
+    func createNewChat(target: String, model: String, text: String) async -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "Prompt cannot be empty." }
+        state = .sending
+        do {
+            let res: SendResult = try await post("/api/new", [
+                "target": target,
+                "model": model,
+                "text": trimmed,
+            ])
+            if res.ok == false {
+                return res.errors?.joined(separator: "; ") ?? res.error ?? "Could not start chat."
+            }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            await loadThreads()
+            if let tid = res.threadId, !tid.isEmpty {
+                select(tid)
+            } else if let newest = threads.first {
+                select(newest.id)
+            }
+            return nil
+        } catch AuthError.unauthorised {
+            handleUnauthorised()
+            return "Session expired — please sign in again."
+        } catch {
+            return error.localizedDescription
+        }
+    }
 
-    private func url(_ path: String) -> URL? {
-        URL(string: base.trimmingCharacters(in: .whitespaces).appending(path))
+    // MARK: Transport
+
+    private enum AuthError: Error { case unauthorised }
+
+    private func handleUnauthorised() {
+        stopPolling()
+        authToken = ""
+        HarborKeychain.clear()
+        authState = .needsLogin
+        authError = "Please sign in with your Harbor username and password."
+    }
+
+    private static func encodeSegment(_ raw: String) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        return raw.addingPercentEncoding(withAllowedCharacters: allowed) ?? raw
+    }
+
+    private func buildURL(_ path: String) -> URL? {
+        var b = base.trimmingCharacters(in: .whitespacesAndNewlines)
+        while b.hasSuffix("/") { b.removeLast() }
+        return URL(string: b + path)
     }
 
     private func get<T: Decodable>(_ path: String) async throws -> T {
-        guard let url = url(path) else { throw URLError(.badURL) }
-        let (data, resp) = try await session.data(from: url)
-        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw URLError(.badServerResponse)
+        guard let url = buildURL(path) else { throw URLError(.badURL) }
+        var req = URLRequest(url: url)
+        if !authToken.isEmpty {
+            req.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
         }
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        if http.statusCode == 401 { throw AuthError.unauthorised }
+        guard (200..<300).contains(http.statusCode) else { throw URLError(.badServerResponse) }
         return try JSONDecoder().decode(T.self, from: data)
     }
 
     private func post<T: Decodable>(_ path: String, _ body: [String: String]) async throws -> T {
-        guard let url = url(path) else { throw URLError(.badURL) }
+        guard let url = buildURL(path) else { throw URLError(.badURL) }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if !authToken.isEmpty {
+            req.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
+        }
         req.httpBody = try JSONEncoder().encode(body)
         let (data, resp) = try await session.data(for: req)
-        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw URLError(.badServerResponse)
+        guard let http = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        if http.statusCode == 401 { throw AuthError.unauthorised }
+        return try JSONDecoder().decode(T.self, from: data)
+    }
+
+    private func postUnchecked<T: Decodable>(_ path: String, _ body: [String: String]) async throws -> T {
+        guard let url = buildURL(path) else { throw URLError(.badURL) }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if !authToken.isEmpty {
+            req.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
         }
+        req.httpBody = try JSONEncoder().encode(body)
+        let (data, _) = try await session.data(for: req)
         return try JSONDecoder().decode(T.self, from: data)
     }
 }

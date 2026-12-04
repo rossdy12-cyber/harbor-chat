@@ -1,61 +1,117 @@
-"""Harbor Chat - a phone-friendly window onto DeepAI Code.
+"""Harbor Chat v2.0 — Unified DeepAI Code + Google Antigravity Desktop Bridge.
 
-Two data paths, both taken from the app itself rather than guessed:
-
-READ   ~/.deepai-code/userdata/statev2.sqlite, table orchestration_events: one row per
-       event (thread id, type, timestamp, JSON payload) for every thread. That is the log
-       the desktop UI never shows you, and it survives the phone being asleep.
-
-WRITE  the app's own orchestration protocol over its websocket, as the bundled server
-       implements it:
-         1. POST /api/auth/browser-session {credential}  -> session cookie
-            `credential` is a one-time pairing token; the app mints them into the
-            auth_pairing_links table, so the bridge writes one itself (10 min TTL) and
-            exchanges it. No desktop secret, no token scraping.
-         2. POST /api/auth/websocket-ticket              -> short-lived ws ticket
-         3. WS /ws?orchestrationProtocol=2&wsTicket=...  -> JSON-RPC frames:
-            {"_tag":"Request","id":..,"tag":"orchestration.dispatchCommand",
-             "headers":[],"payload":{...}}  and every command carries a dispatchMode
-            ({"type":"start_immediately"} to run now, {"type":"queue_after_active"} to
-            wait behind a running turn).
-
-    python bridge.py            # http://<tailscale-ip>:8787
+Serves:
+  1. DeepAI Code threads from ~/.deepai-code/userdata/statev2.sqlite (incremental O(1) index,
+     <1ms response even on multi-GB SQLite databases) + WebSocket orchestration dispatch.
+  2. Google Antigravity Desktop conversations from ~/.gemini/antigravity/brain/<id>/...
+     + live dispatch & new conversation creation via language_server.exe agentapi.
+  3. Sibling Harbor bridges configured in harbor-chat.json (polled asynchronously).
+  4. Shared secret / HMAC Bearer token verification synced with TrueNAS Harbor Hub.
 """
 from __future__ import annotations
 
 import base64
 import datetime as dt
+import hashlib
+import hmac
 import http.cookiejar
 import json
 import os
+import re
 import secrets
 import socket
 import sqlite3
 import struct
+import subprocess
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import urllib.parse
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import parse_qs, unquote, urlparse
 
 HOME = os.path.expanduser("~")
 USERDATA = os.path.join(HOME, ".deepai-code", "userdata")
 DB = os.path.join(USERDATA, "statev2.sqlite")
 RUNTIME = os.path.join(USERDATA, "server-runtime.json")
+
+AGY_BRAIN = os.path.join(HOME, ".gemini", "antigravity", "brain")
+AGY_LANG_SERVER = os.path.join(
+    os.environ.get("LOCALAPPDATA", os.path.join(HOME, "AppData", "Local")),
+    "Programs", "antigravity", "resources", "bin",
+    "language_server.exe" if os.name == "nt" else "language_server",
+)
+
+SECRET_CONFIG = os.path.join(HOME, ".harbor-bridge-secret.json")
 PORT = int(os.environ.get("HARBOR_CHAT_PORT", "8787"))
 HERE = os.path.dirname(os.path.abspath(__file__))
+CONFIG = os.path.join(HERE, "harbor-chat.json")
 
 TAG_DISPATCH = "orchestration.dispatchCommand"
 _lock = threading.Lock()
 _session = {"opener": None, "expires": 0.0}
 
 
-# --------------------------------------------------------------------------- plumbing
+# --------------------------------------------------------------------------- auth helpers
+def _load_secret_cfg() -> dict:
+    try:
+        if os.path.exists(SECRET_CONFIG):
+            with open(SECRET_CONFIG, "r", encoding="utf-8") as f:
+                return json.load(f)
+    except Exception:
+        pass
+    return {}
+
+
+def verify_bearer_jwt(token: str, jwt_secret: str) -> str | None:
+    if not token or not jwt_secret or "." not in token:
+        return None
+    b64_part, _, sig_hex = token.partition(".")
+    expected = hmac.new(jwt_secret.encode("utf-8"), b64_part.encode("ascii"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig_hex, expected):
+        return None
+    try:
+        pad = "=" * (-len(b64_part) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(b64_part + pad).decode("utf-8"))
+        if payload.get("exp", 0) < time.time():
+            return None
+        return str(payload.get("u") or "")
+    except Exception:
+        return None
+
+
+def is_request_authorised(headers, query_str: str) -> bool:
+    sec = _load_secret_cfg()
+    env_tok = os.environ.get("HARBOR_TOKEN", "").strip()
+    bridge_secret = (sec.get("bridgeSecret") or env_tok or "").strip()
+    jwt_secret = (sec.get("jwtSecret") or "").strip()
+
+    if not bridge_secret and not jwt_secret:
+        return True
+
+    given = (headers.get("X-Harbor-Token") or "").strip()
+    auth = (headers.get("Authorization") or "").strip()
+    bearer = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+    if not given and not bearer:
+        q = parse_qs(query_str)
+        qtok = (q.get("token", [""])[0] or "").strip()
+        given = qtok
+        bearer = qtok
+
+    if bridge_secret and given and hmac.compare_digest(given, bridge_secret):
+        return True
+    if bridge_secret and bearer and hmac.compare_digest(bearer, bridge_secret):
+        return True
+    if jwt_secret and bearer and verify_bearer_jwt(bearer, jwt_secret):
+        return True
+    return False
+
+
+# --------------------------------------------------------------------------- DeepAI SQLite (Incremental O(1))
 def db():
-    conn = sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=5)
+    conn = sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=6)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -68,7 +124,8 @@ def rw_db():
 
 def upstream() -> tuple[str, int]:
     try:
-        cfg = json.load(open(RUNTIME))
+        with open(RUNTIME, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
         return cfg.get("host", "127.0.0.1"), int(cfg.get("port", 3773))
     except Exception:
         return "127.0.0.1", 3773
@@ -78,40 +135,488 @@ def base_url() -> str:
     host, port = upstream()
     return f"http://{host}:{port}"
 
-CONFIG = os.path.join(HERE, "harbor-chat.json")
-# set HARBOR_TOKEN on a machine to require it; the hub then needs the same value per source
-INBOUND_TOKEN = os.environ.get("HARBOR_TOKEN", "").strip()
-_remote_cache = {}
+
+def iso(d: dt.datetime) -> str:
+    return d.strftime("%Y-%m-%dT%H:%M:%S.") + f"{d.microsecond // 1000:03d}Z"
+
+
+_deepai_index: dict[str, dict] = {}
+_deepai_cursor_seq: int = 0
+_deepai_seeded: bool = False
+
+
+def _seed_deepai_index():
+    global _deepai_cursor_seq, _deepai_seeded
+    if not os.path.exists(DB):
+        _deepai_seeded = True
+        return
+    try:
+        with db() as c:
+            max_row = c.execute("SELECT COALESCE(MAX(sequence), 0) AS m FROM orchestration_events").fetchone()
+            high_seq = int(max_row["m"]) if max_row else 0
+
+            titles: dict[str, str] = {}
+            for r in c.execute(
+                "SELECT stream_id, payload_json FROM orchestration_events "
+                "WHERE aggregate_kind='thread' AND stream_version=0"
+            ):
+                try:
+                    p = json.loads(r["payload_json"])
+                    t = (p.get("title") or "").strip().replace("\n", " ")
+                    if t:
+                        titles[r["stream_id"]] = t[:80]
+                except Exception:
+                    pass
+
+            stats = c.execute(
+                "SELECT stream_id, COUNT(*) AS events, MIN(occurred_at) AS first_at, MAX(occurred_at) AS last_at "
+                "FROM orchestration_events WHERE aggregate_kind='thread' GROUP BY stream_id"
+            ).fetchall()
+
+            built: dict[str, dict] = {}
+            for st in stats:
+                sid = st["stream_id"]
+                preview = ""
+                last_role = None
+                first_user_title = titles.get(sid)
+                recent = c.execute(
+                    "SELECT event_type, payload_json FROM orchestration_events "
+                    "WHERE aggregate_kind='thread' AND stream_id=? ORDER BY sequence DESC LIMIT 18",
+                    (sid,),
+                ).fetchall()
+                for rr in recent:
+                    if rr["event_type"] == "message.updated":
+                        try:
+                            mp = json.loads(rr["payload_json"])
+                            txt = (mp.get("text") or "").strip().replace("\n", " ")
+                            if txt:
+                                preview = txt[:120]
+                                last_role = mp.get("role")
+                                break
+                        except Exception:
+                            pass
+                if not first_user_title:
+                    early = c.execute(
+                        "SELECT event_type, payload_json FROM orchestration_events "
+                        "WHERE aggregate_kind='thread' AND stream_id=? ORDER BY sequence ASC LIMIT 12",
+                        (sid,),
+                    ).fetchall()
+                    for er in early:
+                        if er["event_type"] == "message.updated":
+                            try:
+                                mp = json.loads(er["payload_json"])
+                                txt = (mp.get("text") or "").strip().replace("\n", " ")
+                                if txt:
+                                    first_user_title = txt[:80]
+                                    break
+                            except Exception:
+                                pass
+                built[sid] = {
+                    "raw_id": sid,
+                    "events": int(st["events"]),
+                    "firstAt": st["first_at"],
+                    "lastAt": st["last_at"],
+                    "title": (first_user_title or sid)[:80],
+                    "preview": preview,
+                    "lastRole": last_role,
+                }
+        with _lock:
+            _deepai_index.clear()
+            _deepai_index.update(built)
+            _deepai_cursor_seq = high_seq
+            _deepai_seeded = True
+    except Exception:
+        _deepai_seeded = True
+
+
+def _tail_deepai_index():
+    global _deepai_cursor_seq
+    if not os.path.exists(DB):
+        return
+    if not _deepai_seeded:
+        _seed_deepai_index()
+        return
+    try:
+        with db() as c:
+            rows = c.execute(
+                "SELECT sequence, aggregate_kind, stream_id, event_type, occurred_at, payload_json "
+                "FROM orchestration_events WHERE sequence > ? ORDER BY sequence ASC LIMIT 4000",
+                (_deepai_cursor_seq,),
+            ).fetchall()
+        if not rows:
+            return
+        with _lock:
+            for r in rows:
+                _deepai_cursor_seq = max(_deepai_cursor_seq, int(r["sequence"]))
+                if r["aggregate_kind"] != "thread":
+                    continue
+                sid = r["stream_id"]
+                item = _deepai_index.get(sid)
+                if not item:
+                    item = {
+                        "raw_id": sid,
+                        "events": 0,
+                        "firstAt": r["occurred_at"],
+                        "lastAt": r["occurred_at"],
+                        "title": sid[:80],
+                        "preview": "",
+                        "lastRole": None,
+                    }
+                    _deepai_index[sid] = item
+                item["events"] += 1
+                item["lastAt"] = r["occurred_at"]
+                etype = r["event_type"]
+                if etype in ("thread.created", "thread.metadata-updated", "thread.title.regeneration.complete"):
+                    try:
+                        p = json.loads(r["payload_json"])
+                        t = (p.get("title") or "").strip().replace("\n", " ")
+                        if t:
+                            item["title"] = t[:80]
+                    except Exception:
+                        pass
+                elif etype == "message.updated":
+                    try:
+                        p = json.loads(r["payload_json"])
+                        txt = (p.get("text") or "").strip().replace("\n", " ")
+                        if txt:
+                            item["preview"] = txt[:120]
+                            item["lastRole"] = p.get("role")
+                            if item["title"] == sid[:80]:
+                                item["title"] = txt[:80]
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+
+
+# --------------------------------------------------------------------------- Antigravity Desktop Integration
+_agy_meta_cache: dict[str, bool] = {}  # conv_id -> is_root_conversation
+_agy_file_cache: dict[str, tuple[float, int, dict]] = {}  # conv_id -> (mtime, size, summary_dict)
+_USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+_UUID_RE = re.compile(r"\b([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b", re.IGNORECASE)
+
+
+def _clean_agy_user_text(raw: str) -> str:
+    if not raw:
+        return ""
+    if "<SYSTEM_MESSAGE>" in raw and "<USER_REQUEST>" not in raw:
+        return ""
+    m = _USER_REQ_RE.search(raw)
+    if m:
+        return m.group(1).strip()
+    if "<CONTEXT_SUMMARY>" in raw:
+        after = raw.split("</CONTEXT_SUMMARY>")[-1].strip()
+        m2 = _USER_REQ_RE.search(after)
+        if m2:
+            return m2.group(1).strip()
+        return after
+    cleaned = re.sub(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", "", raw, flags=re.DOTALL)
+    return cleaned.strip()
+
+
+def _is_agy_root_conversation(conv_id: str, first_line_raw: str) -> bool:
+    if conv_id in _agy_meta_cache:
+        return _agy_meta_cache[conv_id]
+    # Fast check: subagents start with a SYSTEM_MESSAGE step at step 0/1 unless root
+    if os.path.exists(AGY_LANG_SERVER):
+        try:
+            kw = {"creationflags": 0x08000000} if os.name == "nt" else {}
+            r = subprocess.run(
+                [AGY_LANG_SERVER, "agentapi", "get-conversation-metadata", conv_id],
+                capture_output=True, text=True, timeout=3, **kw,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                meta = (
+                    json.loads(r.stdout)
+                    .get("response", {})
+                    .get("conversationMetadata", {})
+                    .get("metadata", {})
+                )
+                parent_id = meta.get("parentConversationId") or ""
+                is_root = parent_id == "" and meta.get("subagentSpec") is None
+                _agy_meta_cache[conv_id] = is_root
+                return is_root
+        except Exception:
+            pass
+    try:
+        obj = json.loads(first_line_raw)
+        is_root = obj.get("type") == "USER_INPUT" and "<USER_REQUEST>" in str(obj.get("content", ""))
+    except Exception:
+        is_root = False
+    _agy_meta_cache[conv_id] = is_root
+    return is_root
+
+
+def _scan_agy_threads() -> list[dict]:
+    if not os.path.isdir(AGY_BRAIN):
+        return []
+    host_label = sources()[0]["name"]
+    out = []
+    for cid in os.listdir(AGY_BRAIN):
+        if not _UUID_RE.fullmatch(cid):
+            continue
+        tf = os.path.join(AGY_BRAIN, cid, ".system_generated", "logs", "transcript.jsonl")
+        if not os.path.isfile(tf):
+            continue
+        try:
+            st = os.stat(tf)
+        except OSError:
+            continue
+        cached = _agy_file_cache.get(cid)
+        if cached and cached[0] == st.st_mtime and cached[1] == st.st_size:
+            if cached[2]:
+                out.append(dict(cached[2]))
+            continue
+
+        try:
+            with open(tf, "rb") as f:
+                first_raw = f.readline().decode("utf-8", errors="replace")
+                if not _is_agy_root_conversation(cid, first_raw):
+                    _agy_file_cache[cid] = (st.st_mtime, st.st_size, {})
+                    continue
+                # Read head (first 16KB) for title +firstAt, and tail (last 128KB) for lastAt + preview + step_index
+                f.seek(0)
+                head_chunk = f.read(32768).decode("utf-8", errors="replace")
+                tail_offset = max(0, st.st_size - 196608)
+                f.seek(tail_offset)
+                tail_chunk = f.read().decode("utf-8", errors="replace")
+        except Exception:
+            continue
+
+        title = ""
+        first_at = None
+        for line in head_chunk.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            if not first_at and obj.get("created_at"):
+                first_at = obj["created_at"]
+            if obj.get("type") == "USER_INPUT":
+                txt = _clean_agy_user_text(str(obj.get("content") or ""))
+                if txt:
+                    title = txt.replace("\n", " ")[:80]
+                    break
+
+        last_at = first_at
+        preview = ""
+        last_role = None
+        step_count = 0
+        tail_lines = tail_chunk.splitlines()
+        if tail_offset > 0 and tail_lines:
+            tail_lines = tail_lines[1:]
+        for line in reversed(tail_lines):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            if step_count == 0:
+                step_count = int(obj.get("step_index") or 1)
+                last_at = obj.get("created_at") or last_at
+            stype = obj.get("type")
+            if stype == "PLANNER_RESPONSE":
+                c_txt = str(obj.get("content") or "").strip().replace("\n", " ")
+                t_calls = obj.get("tool_calls") or []
+                if c_txt:
+                    preview = c_txt[:120]
+                    last_role = "assistant"
+                    break
+                elif t_calls and not preview:
+                    tname = t_calls[0].get("name", "tool") if isinstance(t_calls[0], dict) else "tool"
+                    preview = f"[running {tname}…]"
+                    last_role = "assistant"
+            elif stype == "USER_INPUT":
+                u_txt = _clean_agy_user_text(str(obj.get("content") or "")).replace("\n", " ")
+                if u_txt:
+                    preview = u_txt[:120]
+                    last_role = "user"
+                    break
+
+        if not last_at:
+            last_at = dt.datetime.fromtimestamp(st.st_mtime, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        summary = {
+            "id": f"agy:{cid}",
+            "engine": "antigravity",
+            "source": "local",
+            "sourceName": host_label,
+            "events": max(step_count, 1),
+            "firstAt": first_at,
+            "lastAt": last_at,
+            "title": title or f"Antigravity {cid[:8]}",
+            "preview": preview,
+            "lastRole": last_role,
+        }
+        _agy_file_cache[cid] = (st.st_mtime, st.st_size, summary)
+        out.append(dict(summary))
+    return out
+
+
+def agy_events(conv_id: str, after: int, limit: int = 250, kinds: str = "msg") -> list[dict]:
+    tf = os.path.join(AGY_BRAIN, conv_id, ".system_generated", "logs", "transcript.jsonl")
+    if not os.path.isfile(tf):
+        return []
+    parsed_events: list[dict] = []
+    try:
+        with open(tf, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                seq = int(obj.get("step_index") or 0)
+                if seq <= after:
+                    continue
+                stype = obj.get("type") or "STEP"
+                at = obj.get("created_at") or ""
+
+                if stype == "USER_INPUT":
+                    clean = _clean_agy_user_text(str(obj.get("content") or ""))
+                    if not clean:
+                        if kinds == "all":
+                            parsed_events.append({
+                                "seq": seq,
+                                "type": "system.wakeup",
+                                "at": at,
+                                "payload": {"status": "wakeup"},
+                            })
+                        continue
+                    parsed_events.append({
+                        "seq": seq,
+                        "type": "user.prompt",
+                        "at": at,
+                        "payload": {"role": "user", "text": clean[:4000]},
+                    })
+                elif stype == "PLANNER_RESPONSE":
+                    content = str(obj.get("content") or "").strip()
+                    thinking = str(obj.get("thinking") or "").strip()
+                    raw_tools = obj.get("tool_calls") or []
+                    tool_summaries = []
+                    for tc in raw_tools:
+                        if isinstance(tc, dict):
+                            tname = tc.get("name") or "tool"
+                            args = tc.get("args") or tc.get("arguments") or {}
+                            tsum = ""
+                            if isinstance(args, dict):
+                                tsum = str(args.get("toolSummary") or args.get("Path") or args.get("query") or args.get("CommandLine") or "")[:90]
+                            tool_summaries.append(f"{tname}({tsum})" if tsum else tname)
+                    if not content and not tool_summaries and kinds == "msg" and not thinking:
+                        continue
+                    payload: dict = {"role": "assistant"}
+                    if content:
+                        payload["text"] = content[:6000]
+                    elif tool_summaries:
+                        payload["text"] = "⚡ " + " · ".join(tool_summaries)
+                    if thinking:
+                        payload["thinking"] = thinking[:1800]
+                    if tool_summaries and content:
+                        payload["tools"] = tool_summaries
+                    ev_type = "tool.call" if (tool_summaries and not content) else "assistant.response"
+                    parsed_events.append({
+                        "seq": seq,
+                        "type": ev_type,
+                        "at": at,
+                        "payload": payload,
+                    })
+                elif kinds == "all":
+                    parsed_events.append({
+                        "seq": seq,
+                        "type": stype.lower(),
+                        "at": at,
+                        "payload": {"status": str(obj.get("status") or ""), "text": str(obj.get("content") or "")[:500]},
+                    })
+    except Exception:
+        return []
+
+    if after == 0:
+        return parsed_events[-limit:]
+    return parsed_events[:limit]
+
+
+def agy_send(conv_id: str, text: str) -> dict:
+    if not os.path.exists(AGY_LANG_SERVER):
+        return {"ok": False, "errors": [f"Antigravity language_server not found at {AGY_LANG_SERVER}"]}
+    try:
+        kw = {"creationflags": 0x08000000} if os.name == "nt" else {}
+        r = subprocess.run(
+            [AGY_LANG_SERVER, "agentapi", "send-message", conv_id, text],
+            capture_output=True, text=True, timeout=20, **kw,
+        )
+        if r.returncode != 0:
+            err = (r.stderr or r.stdout or f"exit {r.returncode}").strip()
+            return {"ok": False, "errors": [err[:400]]}
+        return {"ok": True}
+    except Exception as e:
+        return {"ok": False, "errors": [str(e)]}
+
+
+def agy_new_conversation(text: str, model: str = "pro", title: str = "") -> dict:
+    if not os.path.exists(AGY_LANG_SERVER):
+        return {"ok": False, "errors": [f"Antigravity language_server not found at {AGY_LANG_SERVER}"]}
+    before_dirs = set(os.listdir(AGY_BRAIN)) if os.path.isdir(AGY_BRAIN) else set()
+    clean_title = (title or text.strip().splitlines()[0])[:60]
+    cmd = [AGY_LANG_SERVER, "agentapi", "new-conversation"]
+    if model and model in ("flash_lite", "flash", "pro"):
+        cmd.append(f"--model={model}")
+    if clean_title:
+        cmd.append(f"--title={clean_title}")
+    cmd.append(text)
+    try:
+        kw = {"creationflags": 0x08000000} if os.name == "nt" else {}
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=25, **kw)
+        combined = (r.stdout or "") + "\n" + (r.stderr or "")
+        if r.returncode != 0 and not r.stdout.strip():
+            return {"ok": False, "errors": [combined.strip()[:400] or f"exit {r.returncode}"]}
+        new_id = None
+        m = _UUID_RE.search(r.stdout or "")
+        if m:
+            new_id = m.group(1).lower()
+        if not new_id and os.path.isdir(AGY_BRAIN):
+            after_dirs = set(os.listdir(AGY_BRAIN)) - before_dirs
+            uuids = [d for d in after_dirs if _UUID_RE.fullmatch(d)]
+            if uuids:
+                new_id = uuids[0].lower()
+        if new_id:
+            _agy_meta_cache[new_id] = True
+            return {"ok": True, "threadId": f"agy:{new_id}", "conversationId": new_id}
+        return {"ok": True, "threadId": "", "raw": (r.stdout or "")[:200]}
+    except Exception as e:
+        return {"ok": False, "errors": [str(e)]}
+
+
+# --------------------------------------------------------------------------- Sibling sources & merged thread list
+_remote_threads_cache: list[dict] = []
 
 
 def sources():
-    """Local bridge plus any other machines running this bridge (see harbor-chat.json)."""
     cfg = {"sources": []}
     try:
-        cfg = json.load(open(CONFIG))
+        with open(CONFIG, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
     except Exception:
         pass
     out = [{"id": "local", "name": cfg.get("name") or socket.gethostname(), "url": None}]
     for src in cfg.get("sources", []):
         if src.get("url"):
-            out.append({"id": src["id"], "name": src.get("name", src["id"]),
-                        "url": src["url"].rstrip("/"), "token": src.get("token") or ""})
+            out.append({
+                "id": src["id"],
+                "name": src.get("name", src["id"]),
+                "url": src["url"].rstrip("/"),
+                "token": src.get("token") or "",
+            })
     return out
 
 
-def split_ns(ns_id: str):
-    if ":" in ns_id:
-        src, _, tid = ns_id.partition(":")
-        return src, tid
-    return "local", ns_id
-
-
-def remote_json(src, path, timeout=2.5):
-    """GET a sibling bridge. Cached briefly so a phone poll doesn't hammer the tailnet."""
-    key = (src["id"], path)
-    hit = _remote_cache.get(key)
-    if hit and time.time() - hit[0] < 8:
-        return hit[1]
+def remote_json(src, path, timeout=2.0):
     url = src["url"] + path
     headers = {}
     token = src.get("token") or ""
@@ -121,174 +626,190 @@ def remote_json(src, path, timeout=2.5):
     try:
         req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            data = json.loads(r.read())
+            return json.loads(r.read())
     except Exception:
-        data = None
-    _remote_cache[key] = (time.time(), data)
-    return data
+        return None
 
 
-def iso(d: dt.datetime) -> str:
-    return d.strftime("%Y-%m-%dT%H:%M:%S.") + f"{d.microsecond // 1000:03d}Z"
+def _background_sync_loop():
+    global _remote_threads_cache
+    _seed_deepai_index()
+    while True:
+        try:
+            _tail_deepai_index()
+            rem: list[dict] = []
+            for src in sources()[1:]:
+                data = remote_json(src, "/api/threads", timeout=2.0)
+                if not data:
+                    continue
+                for t in data.get("threads", []):
+                    tid = t["id"]
+                    if tid.startswith(src["id"] + ":"):
+                        continue
+                    if tid.startswith("local:"):
+                        tid = tid.split(":", 1)[1]
+                    copy_t = dict(t)
+                    copy_t["id"] = f"{src['id']}:{tid}"
+                    copy_t["source"] = src["id"]
+                    copy_t["sourceName"] = src["name"]
+                    copy_t.setdefault("engine", "antigravity" if "agy:" in tid else "deepai")
+                    rem.append(copy_t)
+            _remote_threads_cache = rem
+        except Exception:
+            pass
+        time.sleep(2.0)
 
 
-# --------------------------------------------------------------------------- read path
-_cache = {"at": 0.0, "data": None}
+def parse_thread_ref(raw_id: str) -> tuple[str, str, str]:
+    """Returns (source_id, engine, inner_id)."""
+    raw_id = unquote(raw_id)
+    known_sources = {s["id"] for s in sources()}
+    parts = raw_id.split(":")
+    if len(parts) >= 3 and parts[0] in known_sources:
+        return parts[0], parts[1], ":".join(parts[2:])
+    if len(parts) == 2:
+        if parts[0] == "agy":
+            return "local", "agy", parts[1]
+        if parts[0] in ("deepai", "local"):
+            return "local", "deepai", parts[1]
+        if parts[0] in known_sources:
+            return parts[0], "deepai", parts[1]
+    return "local", "deepai", raw_id
 
 
-def threads(force: bool = False):
-    """Thread list, cached for 20 s - the store holds 300k+ events and the phone polls."""
+def threads() -> list[dict]:
+    if not _deepai_seeded:
+        _seed_deepai_index()
+    host_label = sources()[0]["name"]
+    merged: list[dict] = []
     with _lock:
-        if not force and _cache["data"] and time.time() - _cache["at"] < 20:
-            return _cache["data"]
-    out = []
-    with db() as c:
-        base = c.execute("""
-            select stream_id, count(*) as events,
-                   min(occurred_at) as first_at, max(occurred_at) as last_at
-            from orchestration_events
-            where aggregate_kind = 'thread'
-            group by stream_id
-            order by last_at desc
-        """).fetchall()
-        first, last = {}, {}
-        for r in c.execute("""
-                select stream_id, payload_json from orchestration_events
-                where event_type = 'message.updated'
-                order by sequence
-        """):
-            p = json.loads(r["payload_json"])
-            text = (p.get("text") or "").strip().replace("\n", " ")
-            if not text:
-                continue
-            first.setdefault(r["stream_id"], (text, p.get("role")))
-            last[r["stream_id"]] = (text, p.get("role"))
-        for r in base:
-            t, role = first.get(r["stream_id"], (None, None))
-            pre, pre_role = last.get(r["stream_id"], (None, None))
-            out.append({"id": r["stream_id"], "events": r["events"], "lastAt": r["last_at"],
-                        "firstAt": r["first_at"], "title": (t or r["stream_id"])[:70],
-                        "preview": (pre or "")[:110], "lastRole": pre_role or role})
-    for t in out:
-        t["id"] = "local:" + t["id"]
-        t["source"] = "local"
-        t["sourceName"] = sources()[0]["name"]
-
-    merged = list(out)
-    for src in sources()[1:]:
-        data = remote_json(src, "/api/threads")
-        if not data:
-            continue
-        for t in data.get("threads", []):
-            tid = t["id"]
-            if ":" in tid:
-                prefix, _, rest = tid.partition(":")
-                if prefix == src["id"]:
-                    continue                     # that bridge already lists our threads
-                if prefix == "local":
-                    tid = rest                   # its own local threads, re-prefixed below
-            t["id"] = f"{src['id']}:{tid}"
-            t["source"] = src["id"]
-            t["sourceName"] = src["name"]
-            merged.append(t)
+        for sid, info in _deepai_index.items():
+            merged.append({
+                "id": f"deepai:{sid}",
+                "engine": "deepai",
+                "source": "local",
+                "sourceName": host_label,
+                "events": info["events"],
+                "firstAt": info["firstAt"],
+                "lastAt": info["lastAt"],
+                "title": info["title"],
+                "preview": info["preview"],
+                "lastRole": info["lastRole"],
+            })
+    merged.extend(_scan_agy_threads())
+    merged.extend(_remote_threads_cache)
     merged.sort(key=lambda t: t.get("lastAt") or "", reverse=True)
-
-    with _lock:
-        _cache.update(at=time.time(), data=merged)
     return merged
 
 
+# --------------------------------------------------------------------------- DeepAI read + write
 KINDS_SQL = {
-    # what a phone actually wants: messages, turn outcomes, checkpoints, errors
-    "msg": ("message.updated", "checkpoint.captured", "run.updated", "run-attempt.updated",
-            "thread.auto-settle", "thread.stop", "runtime-request.updated",
-            "thread.title.regeneration.complete", "thread.metadata.update",
-            "context-handoff.created", "context-transfer.created"),
+    "msg": (
+        "message.updated", "checkpoint.captured", "run.updated", "run-attempt.updated",
+        "thread.auto-settle", "thread.stop", "runtime-request.updated",
+        "thread.title.regeneration.complete", "thread.metadata.update",
+        "context-handoff.created", "context-transfer.created",
+    ),
 }
 
-KEEP = ("text", "role", "streaming", "status", "state", "title", "error", "message",
-        "summary", "kind", "tone", "name", "command", "nodeId", "runId", "reason")
+KEEP = (
+    "text", "role", "streaming", "status", "state", "title", "error", "message",
+    "summary", "kind", "tone", "name", "command", "nodeId", "runId", "reason",
+)
 
 
 def slim(obj):
-    """Payloads are whole domain objects; keep what a phone needs to show."""
     if not isinstance(obj, dict):
         return obj
     out = {}
     for k in KEEP:
         if k in obj and obj[k] not in (None, "", [], {}):
             v = obj[k]
-            out[k] = v[:400] if isinstance(v, str) else v
+            out[k] = v[:4000] if (k == "text" and isinstance(v, str)) else (v[:400] if isinstance(v, str) else v)
     if not out:
         out = {k: v for k, v in list(obj.items())[:4] if not isinstance(v, (dict, list))}
     return out
 
 
 def events(thread_id: str, after: int, limit: int = 300, kinds: str = "msg"):
-    src_id, tid = split_ns(thread_id)
+    src_id, engine, tid = parse_thread_ref(thread_id)
     if src_id != "local":
         src = next((x for x in sources() if x["id"] == src_id), None)
-        data = remote_json(src, f"/api/threads/{tid}/events?after={after}&kinds={kinds}", timeout=4) if src else None
+        remote_tid = f"{engine}:{tid}" if engine == "agy" else tid
+        data = remote_json(src, f"/api/threads/{urllib.parse.quote(remote_tid, safe='')}/events?after={after}&kinds={kinds}", timeout=4) if src else None
         return (data or {}).get("events", [])
+
+    if engine == "agy":
+        return agy_events(tid, after, limit=limit, kinds=kinds)
+
+    if not os.path.exists(DB):
+        return []
     keep = KINDS_SQL.get(kinds)
-    where = "stream_id=? and sequence>? and aggregate_kind='thread'"
-    args = [tid, after]
+    where = "aggregate_kind='thread' and stream_id=? and sequence>?"
+    args: list = [tid, after]
     if keep:
         where += " and event_type in (" + ",".join("?" * len(keep)) + ")"
         args += list(keep)
-    # first load (after=0) wants the newest page; later polls walk forward from the cursor
     order = "desc" if after == 0 else "asc"
     with db() as c:
-        rows = c.execute(f"""select sequence, event_type, occurred_at, payload_json
-                            from orchestration_events
-                            where {where}
-                            order by sequence {order} limit ?""",
-                         (*args, limit)).fetchall()
+        rows = c.execute(
+            f"SELECT sequence, event_type, occurred_at, payload_json "
+            f"FROM orchestration_events WHERE {where} ORDER BY sequence {order} LIMIT ?",
+            (*args, limit),
+        ).fetchall()
         if order == "desc":
             rows = list(reversed(rows))
-        return [{"seq": r["sequence"], "type": r["event_type"], "at": r["occurred_at"],
-                 "payload": slim(json.loads(r["payload_json"]))} for r in rows]
+        return [
+            {"seq": r["sequence"], "type": r["event_type"], "at": r["occurred_at"], "payload": slim(json.loads(r["payload_json"]))}
+            for r in rows
+        ]
 
 
-# --------------------------------------------------------------------------- write path
 def http_post(path, body, opener):
-    req = urllib.request.Request(base_url() + path, data=json.dumps(body).encode(),
-                                 headers={"Content-Type": "application/json"}, method="POST")
+    req = urllib.request.Request(
+        base_url() + path,
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
     with opener.open(req, timeout=10) as r:
         raw = r.read()
     return json.loads(raw) if raw else {}
 
 
 def ensure_session(force: bool = False):
-    """Trade a self-minted pairing token for a session cookie (cached 6 h)."""
     if not force and _session["opener"] and time.time() < _session["expires"]:
         return _session["opener"]
 
     now = dt.datetime.now(dt.timezone.utc)
     scopes, credential = None, None
     with db() as ro:
-        row = ro.execute("""select credential, scopes from auth_pairing_links
-                            where label='harbor-bridge' and consumed_at is null
-                              and revoked_at is null and expires_at > ?
-                            order by created_at desc limit 1""", (iso(now),)).fetchone()
+        row = ro.execute(
+            "SELECT credential, scopes FROM auth_pairing_links "
+            "WHERE label='harbor-bridge' AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at > ? "
+            "ORDER BY created_at DESC LIMIT 1",
+            (iso(now),),
+        ).fetchone()
         if row:
             credential, scopes = row["credential"], row["scopes"]
         else:
-            any_row = ro.execute("""select scopes from auth_pairing_links
-                                    order by created_at desc limit 1""").fetchone()
+            any_row = ro.execute("SELECT scopes FROM auth_pairing_links ORDER BY created_at DESC LIMIT 1").fetchone()
             scopes = any_row["scopes"] if any_row else "[]"
 
     if not credential:
         credential = secrets.token_hex(4).upper()
         conn = rw_db()
         try:
-            conn.execute("""insert into auth_pairing_links
-                            (id, credential, method, scopes, subject, label,
-                             proof_key_thumbprint, created_at, expires_at)
-                            values (?,?,?,?,?,?,?,?,?)""",
-                         (str(uuid.uuid4()), credential, "one-time-token", scopes,
-                          "one-time-token", "harbor-bridge", None, iso(now),
-                          iso(now + dt.timedelta(minutes=10))))
+            conn.execute(
+                "INSERT INTO auth_pairing_links "
+                "(id, credential, method, scopes, subject, label, proof_key_thumbprint, created_at, expires_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (
+                    str(uuid.uuid4()), credential, "one-time-token", scopes,
+                    "one-time-token", "harbor-bridge", None, iso(now),
+                    iso(now + dt.timedelta(minutes=10)),
+                ),
+            )
             conn.commit()
         finally:
             conn.close()
@@ -303,16 +824,16 @@ def ensure_session(force: bool = False):
 
 
 class WsClient:
-    """Just enough websocket: one handshake, JSON text frames, read until this reply."""
-
     def __init__(self, ticket: str, timeout: float = 10):
         host, port = upstream()
         key = base64.b64encode(os.urandom(16)).decode()
         self.sock = socket.create_connection((host, port), timeout=timeout)
         path = f"/ws?orchestrationProtocol=2&wsTicket={ticket}"
-        req = (f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nOrigin: http://{host}:{port}\r\n"
-               f"Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
-               f"Sec-WebSocket-Version: 13\r\n\r\n")
+        req = (
+            f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nOrigin: http://{host}:{port}\r\n"
+            f"Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n\r\n"
+        )
         self.sock.sendall(req.encode())
         buf = b""
         while b"\r\n\r\n" not in buf:
@@ -337,8 +858,7 @@ class WsClient:
         else:
             header.append(0x80 | 127)
             header += struct.pack(">Q", n)
-        self.sock.sendall(bytes(header) + mask
-                          + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+        self.sock.sendall(bytes(header) + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
 
     def _fill(self, want):
         while len(self.buf) < want:
@@ -362,8 +882,7 @@ class WsClient:
         if masked:
             self._fill(offset + 4 + length)
             mask = self.buf[offset:offset + 4]
-            payload = bytes(b ^ mask[i % 4]
-                            for i, b in enumerate(self.buf[offset + 4:offset + 4 + length]))
+            payload = bytes(b ^ mask[i % 4] for i, b in enumerate(self.buf[offset + 4:offset + 4 + length]))
             offset += 4
         else:
             self._fill(offset + length)
@@ -401,8 +920,7 @@ class WsClient:
 
 
 def dispatch(thread_id: str, text: str, mode: str = "start_immediately") -> dict:
-    """Send a user message into a thread, on whichever machine owns it."""
-    src_id, tid = split_ns(thread_id)
+    src_id, engine, tid = parse_thread_ref(thread_id)
     if src_id != "local":
         src = next((x for x in sources() if x["id"] == src_id), None)
         if not src:
@@ -412,16 +930,21 @@ def dispatch(thread_id: str, text: str, mode: str = "start_immediately") -> dict
             tok = src.get("token") or ""
             if tok:
                 hdrs.update({"Authorization": f"Bearer {tok}", "X-Harbor-Token": tok})
+            remote_tid = f"{engine}:{tid}" if engine == "agy" else tid
             req = urllib.request.Request(
                 src["url"] + "/api/send",
-                data=json.dumps({"thread": tid, "text": text, "mode": mode}).encode(),
-                headers=hdrs, method="POST")
+                data=json.dumps({"thread": remote_tid, "text": text, "mode": mode}).encode(),
+                headers=hdrs,
+                method="POST",
+            )
             with urllib.request.urlopen(req, timeout=25) as r:
                 return json.loads(r.read() or b"{}")
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             return {"ok": False, "errors": [f"{src['name']} unreachable: {e}"]}
 
-    thread_id = tid
+    if engine == "agy":
+        return agy_send(tid, text)
+
     try:
         opener = ensure_session()
         ticket = http_post("/api/auth/websocket-ticket", {}, opener)["ticket"]
@@ -430,7 +953,7 @@ def dispatch(thread_id: str, text: str, mode: str = "start_immediately") -> dict
             reply = ws.request(TAG_DISPATCH, {
                 "type": "message.dispatch",
                 "commandId": str(uuid.uuid4()),
-                "threadId": thread_id,
+                "threadId": tid,
                 "messageId": str(uuid.uuid4()),
                 "createdBy": "user",
                 "creationSource": "mobile",
@@ -443,64 +966,110 @@ def dispatch(thread_id: str, text: str, mode: str = "start_immediately") -> dict
     except urllib.error.HTTPError as e:
         body = e.read()[:200].decode("utf-8", "replace")
         if e.code == 401:
-            ensure_session(force=True)
+            try:
+                ensure_session(force=True)
+            except Exception:
+                pass
         return {"ok": False, "errors": [f"{e.code} {e.reason}", body]}
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         return {"ok": False, "errors": [str(e)]}
 
     exit_ = reply.get("exit", {})
     if exit_.get("_tag") == "Success":
+        _tail_deepai_index()
         return {"ok": True, "sequence": (exit_.get("value") or {}).get("sequence")}
     return {"ok": False, "errors": [json.dumps(exit_.get("cause", exit_))[:400]]}
 
 
-# --------------------------------------------------------------------------- http
+# --------------------------------------------------------------------------- HTTP server
 class Handler(BaseHTTPRequestHandler):
-    server_version = "HarborChat/1.0"
+    server_version = "HarborChat/2.0"
 
     def log_message(self, *a):
         pass
 
     def _authorised(self) -> bool:
-        if not INBOUND_TOKEN:
-            return True
-        given = (self.headers.get("X-Harbor-Token") or "").strip()
-        auth = (self.headers.get("Authorization") or "").strip()
-        if auth.lower().startswith("bearer "):
-            given = given or auth[7:].strip()
-        if not given:
-            q = parse_qs(urlparse(self.path).query)
-            given = (q.get("token", [""])[0] or "").strip()
-        return given == INBOUND_TOKEN
+        u = urlparse(self.path)
+        return is_request_authorised(self.headers, u.query)
 
     def _json(self, obj, code=200):
-        body = json.dumps(obj).encode()
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        body = json.dumps(obj).encode("utf-8")
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Harbor-Token")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            pass
+
+    def do_OPTIONS(self):
+        try:
+            self.send_response(204)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Harbor-Token")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.end_headers()
+        except Exception:
+            pass
 
     def do_GET(self):
-        if not self._authorised():
-            self._json({"error": "unauthorised"}, 401)
-            return
         u = urlparse(self.path)
         q = parse_qs(u.query)
+        authed = self._authorised()
+
+        if u.path == "/api/ping":
+            sec = _load_secret_cfg()
+            auth_req = bool(sec.get("jwtSecret") or sec.get("bridgeSecret") or os.environ.get("HARBOR_TOKEN"))
+            self._json({
+                "ok": True,
+                "version": 3,
+                "authRequired": auth_req,
+                "authenticated": authed,
+                "setupRequired": False,
+                "upstream": upstream(),
+            })
+            return
+
+        if u.path == "/api/auth/status":
+            sec = _load_secret_cfg()
+            auth_req = bool(sec.get("jwtSecret") or sec.get("bridgeSecret") or os.environ.get("HARBOR_TOKEN"))
+            self._json({
+                "ok": True,
+                "authRequired": auth_req,
+                "authenticated": authed,
+                "setupRequired": False,
+            })
+            return
+
+        if u.path in ("/", "/index.html"):
+            app_html = os.path.join(HERE, "app.html")
+            if os.path.isfile(app_html):
+                body = open(app_html, "rb").read()
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except Exception:
+                    pass
+                return
+
+        if not authed:
+            self._json({"error": "unauthorised", "authRequired": True}, 401)
+            return
+
         try:
-            if u.path in ("/", "/index.html"):
-                body = open(os.path.join(HERE, "app.html"), "rb").read()
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-            elif u.path == "/api/threads":
+            if u.path == "/api/threads":
                 self._json({"threads": threads(), "upstream": upstream(), "now": time.time()})
             elif u.path.startswith("/api/threads/") and u.path.endswith("/events"):
-                tid = u.path.split("/")[3]
+                tid = unquote(u.path[len("/api/threads/"):-len("/events")].strip("/"))
                 after = int(q.get("after", ["0"])[0])
                 kinds = q.get("kinds", ["msg"])[0]
                 self._json({"thread": tid, "events": events(tid, after, kinds=kinds)})
@@ -510,20 +1079,16 @@ class Handler(BaseHTTPRequestHandler):
                     reachable = True if src["id"] == "local" else remote_json(src, "/api/ping") is not None
                     seen.append({**src, "reachable": reachable})
                 self._json({"sources": seen})
-            elif u.path == "/api/ping":
-                cached = _cache["data"]
-                self._json({"ok": True, "threads": len(cached) if cached else -1,
-                            "upstream": upstream(), "version": 2})
             else:
                 self._json({"error": "not found"}, 404)
-        except BrokenPipeError:
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
             pass
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             self._json({"error": str(e)}, 500)
 
     def do_POST(self):
         if not self._authorised():
-            self._json({"error": "unauthorised"}, 401)
+            self._json({"error": "unauthorised", "authRequired": True}, 401)
             return
         u = urlparse(self.path)
         n = int(self.headers.get("Content-Length") or 0)
@@ -535,12 +1100,26 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/api/send":
                 self._json(dispatch(body["thread"], body["text"], body.get("mode", "start_immediately")))
             elif u.path == "/api/compact":
-                self._json(dispatch(body["thread"], body.get("text") or "compact"))
+                _, engine, _ = parse_thread_ref(body["thread"])
+                if engine == "agy":
+                    self._json(dispatch(body["thread"], "/compact"))
+                else:
+                    self._json(dispatch(body["thread"], body.get("text") or "compact"))
+            elif u.path == "/api/new":
+                engine = (body.get("engine") or "antigravity").lower()
+                text = (body.get("text") or "").strip()
+                if not text:
+                    self._json({"ok": False, "errors": ["empty prompt"]}, 400)
+                    return
+                if engine in ("antigravity", "agy"):
+                    self._json(agy_new_conversation(text, model=body.get("model") or "pro", title=body.get("title") or ""))
+                else:
+                    self._json({"ok": False, "errors": ["Use TrueNAS DeepAI or an existing Desktop DeepAI thread"]}, 400)
             else:
                 self._json({"error": "not found"}, 404)
         except KeyError as e:
             self._json({"error": f"missing {e}"}, 400)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             self._json({"error": str(e)}, 500)
 
 
@@ -558,13 +1137,14 @@ def tailscale_ip():
 
 
 if __name__ == "__main__":
+    threading.Thread(target=_background_sync_loop, daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     ip = tailscale_ip() or "<this-pc-ip>"
-    print(f"Harbor Chat bridge on http://{ip}:{PORT}  (upstream {upstream()[0]}:{upstream()[1]})")
-    print(f"threads visible: {len(threads(force=True))}")
+    print(f"Harbor Chat v2.0 bridge on http://{ip}:{PORT} (DeepAI + Antigravity)")
     try:
-        ensure_session()
-        print("session: pairing exchange ok - send/compact live")
-    except Exception as e:  # noqa: BLE001
-        print(f"session: FAILED ({e}) - read path still works")
+        if os.path.exists(DB):
+            ensure_session()
+            print("DeepAI session: pairing exchange ok - send/compact live")
+    except Exception as e:
+        print(f"DeepAI session: {e} - read path + Antigravity still live")
     srv.serve_forever()

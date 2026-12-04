@@ -17,31 +17,66 @@ struct HarborChatApp: App {
 struct RootView: View {
     @EnvironmentObject private var store: ChatStore
     @State private var showThreads = false
+    @State private var showNewChat = false
+    @State private var showAccount = false
 
     var body: some View {
-        NavigationStack {
-            ChatView()
-                .navigationTitle(store.current?.title ?? "Harbor")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Button { showThreads = true } label: {
-                            Image(systemName: "line.3.horizontal")
-                                .foregroundStyle(Theme.ink)
+        Group {
+            if store.isAuthenticated {
+                NavigationStack {
+                    ChatView()
+                        .navigationTitle(store.current?.title ?? "Harbor")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .topBarLeading) {
+                                HStack(spacing: 12) {
+                                    Button { showThreads = true } label: {
+                                        Image(systemName: "line.3.horizontal")
+                                            .foregroundStyle(Theme.ink)
+                                    }
+                                    .accessibilityLabel("Conversations")
+
+                                    Button { showNewChat = true } label: {
+                                        Image(systemName: "square.and.pencil")
+                                            .foregroundStyle(Theme.agy)
+                                    }
+                                    .accessibilityLabel("New Conversation")
+                                }
+                            }
+                            ToolbarItem(placement: .topBarTrailing) {
+                                HStack(spacing: 8) {
+                                    StatePill(state: store.state)
+                                    Button { showAccount = true } label: {
+                                        Image(systemName: "lock.shield")
+                                            .font(.system(size: 14, weight: .semibold))
+                                            .foregroundStyle(Theme.dim)
+                                    }
+                                    .accessibilityLabel("Account & Security")
+                                }
+                            }
                         }
-                        .accessibilityLabel("Chats")
-                    }
-                    ToolbarItem(placement: .topBarTrailing) {
-                        StatePill(state: store.state)
-                    }
+                        .toolbarBackground(Theme.panel, for: .navigationBar)
+                        .toolbarBackground(.visible, for: .navigationBar)
                 }
-                .toolbarBackground(Theme.panel, for: .navigationBar)
-                .toolbarBackground(.visible, for: .navigationBar)
-        }
-        .sheet(isPresented: $showThreads) {
-            ThreadListView(isPresented: $showThreads)
-                .environmentObject(store)
-                .presentationBackground(Theme.panel)
+                .sheet(isPresented: $showThreads) {
+                    ThreadListView(isPresented: $showThreads, showNewChat: $showNewChat)
+                        .environmentObject(store)
+                        .presentationBackground(Theme.panel)
+                }
+                .sheet(isPresented: $showNewChat) {
+                    NewChatSheet()
+                        .environmentObject(store)
+                        .presentationBackground(Theme.panel)
+                }
+                .sheet(isPresented: $showAccount) {
+                    AccountSettingsSheet()
+                        .environmentObject(store)
+                        .presentationBackground(Theme.panel)
+                }
+            } else {
+                AuthGateView()
+                    .environmentObject(store)
+            }
         }
         .task {
             await store.bootstrap()

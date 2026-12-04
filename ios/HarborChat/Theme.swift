@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Gothic vampire palette: oxblood on near-black, one accent red, bone ink.
+/// Gothic vampire palette: oxblood on near-black, crimson DeepAI accent, regal violet Antigravity accent.
 enum Theme {
     static let bg      = Color(red: 0.039, green: 0.020, blue: 0.020)   // #0A0505
     static let panel   = Color(red: 0.078, green: 0.039, blue: 0.039)   // #140A0A
@@ -9,6 +9,7 @@ enum Theme {
     static let dim     = Color(red: 0.627, green: 0.502, blue: 0.502)   // #A08080
     static let red     = Color(red: 0.843, green: 0.149, blue: 0.239)   // #D7263D
     static let oxblood = Color(red: 0.545, green: 0.000, blue: 0.000)   // #8B0000
+    static let agy     = Color(red: 0.655, green: 0.510, blue: 1.000)   // #A782FF
     static let ok      = Color(red: 0.239, green: 0.863, blue: 0.518)
     static let warn    = Color(red: 1.000, green: 0.776, blue: 0.361)
     static let err     = Color(red: 1.000, green: 0.361, blue: 0.361)
@@ -40,7 +41,6 @@ struct HairlineRule: View {
     }
 }
 
-/// Subtle blood gradient behind the log, so the app reads as "vampire" rather than plain black.
 struct BloodBackground: View {
     var body: some View {
         ZStack {
