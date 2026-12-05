@@ -1,5 +1,45 @@
 import Foundation
 
+struct PendingAttachment: Identifiable, Equatable {
+    let id: String
+    let name: String
+    let mimeType: String
+    let data: Data
+
+    init(id: String = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(16).description,
+         name: String,
+         mimeType: String,
+         data: Data) {
+        self.id = id
+        self.name = name
+        self.mimeType = mimeType
+        self.data = data
+    }
+
+    var isImage: Bool {
+        mimeType.lowercased().hasPrefix("image/")
+    }
+
+    var sizeLabel: String {
+        let kb = Double(data.count) / 1024.0
+        if kb >= 1024.0 {
+            return String(format: "%.1f MB", kb / 1024.0)
+        }
+        return String(format: "%.1f KB", max(kb, 0.1))
+    }
+}
+
+struct HarborAttachmentMeta: Identifiable, Decodable, Hashable {
+    let id: String
+    let name: String
+    let mimeType: String
+    let sizeLabel: String?
+
+    var isImage: Bool {
+        mimeType.lowercased().hasPrefix("image/")
+    }
+}
+
 enum EngineFilter: String, CaseIterable, Identifiable {
     case all = "All"
     case antigravity = "Antigravity"
@@ -55,8 +95,20 @@ struct ChatEvent: Identifiable, Decodable, Hashable {
         return items.compactMap { $0.stringValue }
     }
 
+    var attachments: [HarborAttachmentMeta] {
+        guard case .array(let items)? = payload["harborAttachments"] else { return [] }
+        return items.compactMap { item in
+            let d = item.dictionaryValue
+            guard let id = d["id"]?.stringValue, !id.isEmpty else { return nil }
+            let name = d["name"]?.stringValue ?? "attachment"
+            let mime = d["mimeType"]?.stringValue ?? "application/octet-stream"
+            let size = d["sizeLabel"]?.stringValue
+            return HarborAttachmentMeta(id: id, name: name, mimeType: mime, sizeLabel: size)
+        }
+    }
+
     var detail: String? {
-        let skip: Set<String> = ["text", "message", "summary", "title", "role", "streaming", "thinking", "tools"]
+        let skip: Set<String> = ["text", "message", "summary", "title", "role", "streaming", "thinking", "tools", "harborAttachments"]
         let rest = payload.dictionaryValue.filter { !skip.contains($0.key) && !$0.value.isNull }
         guard !rest.isEmpty else { return nil }
         let encoder = JSONEncoder()

@@ -1,4 +1,7 @@
+import PhotosUI
 import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
 
 struct ThreadListView: View {
     @EnvironmentObject private var store: ChatStore
@@ -152,8 +155,17 @@ struct NewChatSheet: View {
     @State private var target: String = "desktop-antigravity"
     @State private var model: String = "pro"
     @State private var prompt: String = ""
+    @State private var pendingAttachments: [PendingAttachment] = []
+    @State private var showPhotoPicker = false
+    @State private var pickedPhotos: [PhotosPickerItem] = []
+    @State private var showCamera = false
+    @State private var showFileImporter = false
     @State private var errorText: String?
     @State private var isCreating = false
+
+    private var canStart: Bool {
+        !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingAttachments.isEmpty
+    }
 
     var body: some View {
         NavigationStack {
@@ -186,6 +198,71 @@ struct NewChatSheet: View {
                             .font(.system(size: 13, design: .monospaced))
                     }
 
+                    Section("Attachments (Optional)") {
+                        HStack(spacing: 12) {
+                            Button {
+                                showPhotoPicker = true
+                            } label: {
+                                Label("Photos", systemImage: "photo.on.rectangle")
+                                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(Theme.agy)
+
+                            if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                                Button {
+                                    showCamera = true
+                                } label: {
+                                    Label("Camera", systemImage: "camera")
+                                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(Theme.agy)
+                            }
+
+                            Button {
+                                showFileImporter = true
+                            } label: {
+                                Label("Files", systemImage: "doc")
+                                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(Theme.red)
+                        }
+                        .padding(.vertical, 2)
+
+                        ForEach(pendingAttachments) { att in
+                            HStack(spacing: 8) {
+                                if att.isImage, let uiImg = UIImage(data: att.data) {
+                                    Image(uiImage: uiImg)
+                                        .resizable()
+                                        .scaledToFill()
+                                        .frame(width: 34, height: 34)
+                                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                                } else {
+                                    Image(systemName: "doc.fill")
+                                        .foregroundStyle(Theme.agy)
+                                }
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(att.name)
+                                        .font(.system(size: 12, design: .monospaced))
+                                        .lineLimit(1)
+                                    Text(att.sizeLabel)
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(Theme.dim)
+                                }
+                                Spacer()
+                                Button {
+                                    pendingAttachments.removeAll { $0.id == att.id }
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .foregroundStyle(Theme.err)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
                     if let errorText {
                         Section {
                             Text(errorText)
@@ -198,6 +275,37 @@ struct NewChatSheet: View {
             }
             .navigationTitle("New Conversation")
             .navigationBarTitleDisplayMode(.inline)
+            .photosPicker(
+                isPresented: $showPhotoPicker,
+                selection: $pickedPhotos,
+                maxSelectionCount: 6,
+                matching: .images
+            )
+            .onChange(of: pickedPhotos) { items in
+                guard !items.isEmpty else { return }
+                pickedPhotos = []
+                Task {
+                    let loaded = await AttachmentHelper.fromPickerItems(items)
+                    pendingAttachments.append(contentsOf: loaded)
+                }
+            }
+            .fullScreenCover(isPresented: $showCamera) {
+                CameraImagePicker { image in
+                    if let att = AttachmentHelper.fromUIImage(image, name: "camera_\(Int(Date().timeIntervalSince1970)).jpg") {
+                        pendingAttachments.append(att)
+                    }
+                }
+                .ignoresSafeArea()
+            }
+            .fileImporter(
+                isPresented: $showFileImporter,
+                allowedContentTypes: [.item],
+                allowsMultipleSelection: true
+            ) { result in
+                if case .success(let urls) = result {
+                    pendingAttachments.append(contentsOf: AttachmentHelper.fromFileURLs(urls))
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("Cancel") { dismiss() }
@@ -207,8 +315,9 @@ struct NewChatSheet: View {
                     Button {
                         isCreating = true
                         errorText = nil
+                        let atts = pendingAttachments
                         Task {
-                            let err = await store.createNewChat(target: target, model: model, text: prompt)
+                            let err = await store.createNewChat(target: target, model: model, text: prompt, attachments: atts)
                             isCreating = false
                             if let err {
                                 errorText = err
@@ -225,7 +334,7 @@ struct NewChatSheet: View {
                                 .foregroundStyle(Theme.red)
                         }
                     }
-                    .disabled(isCreating || prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(isCreating || !canStart)
                 }
             }
             .onAppear {

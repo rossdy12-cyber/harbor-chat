@@ -9,8 +9,8 @@
   <key>CFBundleName</key><string>$(PRODUCT_NAME)</string>
   <key>CFBundleDisplayName</key><string>Harbor</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>2.1.0</string>
-  <key>CFBundleVersion</key><string>22</string>
+  <key>CFBundleShortVersionString</key><string>2.2.0</string>
+  <key>CFBundleVersion</key><string>23</string>
   <key>LSRequiresIPhoneOS</key><true/>
   <key>ITSAppUsesNonExemptEncryption</key><false/>
   <key>UILaunchScreen</key><dict/>
@@ -21,6 +21,10 @@
   <array><string>UIInterfaceOrientationPortrait</string></array>
   <key>NSLocalNetworkUsageDescription</key>
   <string>Harbor connects to your Desktop and TrueNAS DeepAI and Antigravity bridges over your local network or Tailscale.</string>
+  <key>NSCameraUsageDescription</key>
+  <string>Harbor lets you take photos to send directly to DeepAI and Antigravity.</string>
+  <key>NSPhotoLibraryUsageDescription</key>
+  <string>Harbor lets you attach photos and screenshots to DeepAI and Antigravity.</string>
   <key>NSAppTransportSecurity</key>
   <dict>
     <key>NSAllowsArbitraryLoads</key><true/>

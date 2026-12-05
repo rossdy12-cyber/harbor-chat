@@ -6,8 +6,8 @@ options:
   createIntermediateGroups: true
 settings:
   base:
-    MARKETING_VERSION: "2.1.0"
-    CURRENT_PROJECT_VERSION: "22"
+    MARKETING_VERSION: "2.2.0"
+    CURRENT_PROJECT_VERSION: "23"
     SWIFT_VERSION: "5.9"
 targets:
   HarborChat:
@@ -32,6 +32,8 @@ targets:
         UIBackgroundModes:
           - remote-notification
         NSLocalNetworkUsageDescription: Harbor connects to your Desktop and TrueNAS DeepAI and Antigravity bridges over your local network or Tailscale.
+        NSCameraUsageDescription: Harbor lets you take photos to send directly to DeepAI and Antigravity.
+        NSPhotoLibraryUsageDescription: Harbor lets you attach photos and screenshots to DeepAI and Antigravity.
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
     settings:

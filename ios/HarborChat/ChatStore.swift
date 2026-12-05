@@ -96,11 +96,12 @@ final class ChatStore: ObservableObject {
     private var pollTask: Task<Void, Never>?
     private var isPolling: Bool = false
     private var consecutiveFailures: Int = 0
+    private let uploadCache = NSCache<NSString, NSData>()
 
     private let session: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 16
-        cfg.timeoutIntervalForResource = 30
+        cfg.timeoutIntervalForRequest = 45
+        cfg.timeoutIntervalForResource = 90
         cfg.waitsForConnectivity = false
         return URLSession(configuration: cfg)
     }()
@@ -499,13 +500,61 @@ final class ChatStore: ObservableObject {
 
     // MARK: Actions
 
-    func send(_ text: String) async {
+    func loadAttachmentData(id: String) async -> Data? {
+        guard !id.isEmpty else { return nil }
+        if let cached = uploadCache.object(forKey: id as NSString) {
+            return cached as Data
+        }
+        let encoded = Self.encodeSegment(id)
+        guard let url = buildURL("/api/uploads/\(encoded)") else { return nil }
+        for attempt in 0..<2 {
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 30
+            if !authToken.isEmpty {
+                req.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
+            }
+            if let (data, resp) = try? await session.data(for: req),
+               let http = resp as? HTTPURLResponse,
+               (200..<300).contains(http.statusCode),
+               !data.isEmpty {
+                uploadCache.setObject(data as NSData, forKey: id as NSString)
+                return data
+            }
+            if attempt == 0 {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+        }
+        return nil
+    }
+
+    private func serializeAttachments(_ attachments: [PendingAttachment]) -> [[String: String]] {
+        for att in attachments {
+            uploadCache.setObject(att.data as NSData, forKey: att.id as NSString)
+        }
+        return attachments.map { att in
+            [
+                "id": att.id,
+                "name": att.name,
+                "mimeType": att.mimeType,
+                "dataBase64": att.data.base64EncodedString(),
+            ]
+        }
+    }
+
+    func send(_ text: String, attachments: [PendingAttachment] = []) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let id = currentThreadID, !trimmed.isEmpty else { return }
+        guard let id = currentThreadID, (!trimmed.isEmpty || !attachments.isEmpty) else { return }
         actionError = nil
         state = .sending
+        var payload: [String: Any] = [
+            "thread": id,
+            "text": trimmed,
+        ]
+        if !attachments.isEmpty {
+            payload["attachments"] = serializeAttachments(attachments)
+        }
         do {
-            let res: SendResult = try await post("/api/send", ["thread": id, "text": trimmed])
+            let res: SendResult = try await postAny("/api/send", payload)
             if res.ok == false {
                 let errMsg = res.errors?.joined(separator: "; ") ?? res.error ?? "Send rejected"
                 actionError = errMsg
@@ -549,16 +598,20 @@ final class ChatStore: ObservableObject {
         }
     }
 
-    func createNewChat(target: String, model: String, text: String) async -> String? {
+    func createNewChat(target: String, model: String, text: String, attachments: [PendingAttachment] = []) async -> String? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "Prompt cannot be empty." }
+        guard !trimmed.isEmpty || !attachments.isEmpty else { return "Prompt or attachment required." }
         state = .sending
+        var payload: [String: Any] = [
+            "target": target,
+            "model": model,
+            "text": trimmed,
+        ]
+        if !attachments.isEmpty {
+            payload["attachments"] = serializeAttachments(attachments)
+        }
         do {
-            let res: SendResult = try await post("/api/new", [
-                "target": target,
-                "model": model,
-                "text": trimmed,
-            ])
+            let res: SendResult = try await postAny("/api/new", payload)
             if res.ok == false {
                 state = .idle
                 return res.errors?.joined(separator: "; ") ?? res.error ?? "Could not start chat."
@@ -655,6 +708,37 @@ final class ChatStore: ObservableObject {
                 lastError = error
                 if attempt == 0 {
                     try? await Task.sleep(nanoseconds: 300_000_000)
+                }
+            }
+        }
+        throw lastError
+    }
+
+    private func postAny<T: Decodable>(_ path: String, _ body: [String: Any]) async throws -> T {
+        guard let url = buildURL(path) else { throw URLError(.badURL) }
+        let jsonData = try JSONSerialization.data(withJSONObject: body, options: [])
+        var lastError: Error = URLError(.badServerResponse)
+        for attempt in 0..<2 {
+            do {
+                var req = URLRequest(url: url)
+                req.httpMethod = "POST"
+                req.timeoutInterval = 60
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                if !authToken.isEmpty {
+                    req.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
+                }
+                req.httpBody = jsonData
+                let (data, resp) = try await session.data(for: req)
+                guard let http = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+                if http.statusCode == 401 { throw AuthError.unauthorised }
+                return try JSONDecoder().decode(T.self, from: data)
+            } catch AuthError.unauthorised {
+                throw AuthError.unauthorised
+            } catch {
+                if Self.isCancelled(error) { throw error }
+                lastError = error
+                if attempt == 0 {
+                    try? await Task.sleep(nanoseconds: 350_000_000)
                 }
             }
         }

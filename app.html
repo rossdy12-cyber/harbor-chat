@@ -40,9 +40,26 @@
   .ev.assistant .txt { color: var(--ink); }
   .ev.error .txt { color: var(--err); }
   details { margin-top: 4px; color: var(--dim); font-size: 11px; }
+  .att-strip {
+    display: flex; gap: 6px; overflow-x: auto; padding: 6px 10px;
+    background: var(--panel); border-top: 1px solid var(--line);
+  }
+  .att-chip {
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px;
+    background: #221010; border: 1px solid var(--line); border-radius: 8px;
+    font-size: 11px; white-space: nowrap;
+  }
+  .att-chip button {
+    background: none; border: none; color: var(--err); cursor: pointer; padding: 0 2px; font: inherit;
+  }
+  .ev-atts { display: flex; flex-wrap: wrap; gap: 8px; margin: 5px 0; }
+  .ev-att-img {
+    max-width: 240px; max-height: 200px; border-radius: 8px; border: 1px solid var(--line);
+    cursor: pointer; display: block; object-fit: cover;
+  }
   footer {
     display: flex; gap: 8px; padding: 8px 10px; background: var(--panel);
-    border-top: 1px solid var(--line);
+    border-top: 1px solid var(--line); align-items: flex-end;
   }
   footer textarea {
     flex: 1; resize: none; background: #0d0606; color: var(--ink);
@@ -79,7 +96,12 @@
 
 <div id="log"></div>
 
+<div id="attStrip" class="att-strip hidden"></div>
+<input id="fileInput" type="file" multiple class="hidden" onchange="onFilesPicked(this.files,'chat')">
+<input id="newFileInput" type="file" multiple class="hidden" onchange="onFilesPicked(this.files,'new')">
+
 <footer>
+  <button class="btn" onclick="document.getElementById('fileInput').click()" title="Attach photos or files">📎</button>
   <textarea id="draft" rows="2" placeholder="Message DeepAI or Antigravity…"></textarea>
   <button class="btn-red" onclick="sendMsg()">↑</button>
   <button class="btn" onclick="compactThread()">cmp</button>
@@ -135,6 +157,10 @@
     </select>
     <label>Opening Prompt</label>
     <textarea id="newPrompt" rows="4" placeholder="What should the agent build or investigate?"></textarea>
+    <div style="margin-bottom:10px">
+      <button class="btn" type="button" onclick="document.getElementById('newFileInput').click()">📎 Attach Photos / Files</button>
+      <div id="newAttStrip" style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px"></div>
+    </div>
     <div style="display:flex;gap:8px">
       <button class="btn" style="flex:1" onclick="document.getElementById('newModal').classList.add('hidden')">Cancel</button>
       <button class="btn-red" style="flex:1" onclick="submitNew()">Launch</button>
@@ -150,6 +176,75 @@ let threads = [];
 let curThread = localStorage.getItem('harbor.thread') || '';
 let lastSeq = 0;
 let engineFilter = 'all';
+let pendingChatAtts = [];
+let pendingNewAtts = [];
+const blobUrlCache = new Map();
+
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onload = () => {
+      const s = String(fr.result || '');
+      const comma = s.indexOf(',');
+      resolve(comma >= 0 ? s.slice(comma + 1) : s);
+    };
+    fr.onerror = reject;
+    fr.readAsDataURL(file);
+  });
+}
+
+async function onFilesPicked(fileList, targetMode) {
+  if (!fileList || !fileList.length) return;
+  for (const f of Array.from(fileList)) {
+    const b64 = await fileToBase64(f);
+    const id = Math.random().toString(16).slice(2, 18);
+    const item = { id, name: f.name || 'attachment', mimeType: f.type || 'application/octet-stream', dataBase64: b64 };
+    if (targetMode === 'new') pendingNewAtts.push(item);
+    else pendingChatAtts.push(item);
+  }
+  document.getElementById(targetMode === 'new' ? 'newFileInput' : 'fileInput').value = '';
+  renderPendingAtts();
+}
+
+function removePendingAtt(id, mode) {
+  if (mode === 'new') pendingNewAtts = pendingNewAtts.filter(x => x.id !== id);
+  else pendingChatAtts = pendingChatAtts.filter(x => x.id !== id);
+  renderPendingAtts();
+}
+
+function renderPendingAtts() {
+  const s1 = document.getElementById('attStrip');
+  s1.classList.toggle('hidden', pendingChatAtts.length === 0);
+  s1.innerHTML = pendingChatAtts.map(a =>
+    `<span class="att-chip">📎 ${esc(a.name)} <button onclick="removePendingAtt('${a.id}','chat')">×</button></span>`
+  ).join('');
+  const s2 = document.getElementById('newAttStrip');
+  if (s2) {
+    s2.innerHTML = pendingNewAtts.map(a =>
+      `<span class="att-chip">📎 ${esc(a.name)} <button onclick="removePendingAtt('${a.id}','new')">×</button></span>`
+    ).join('');
+  }
+}
+
+async function hydrateUploadImages(container) {
+  for (const img of container.querySelectorAll('img[data-att-id]')) {
+    const id = img.getAttribute('data-att-id');
+    if (!id) continue;
+    if (blobUrlCache.has(id)) {
+      img.src = blobUrlCache.get(id);
+      continue;
+    }
+    try {
+      const r = await fetch(API + '/api/uploads/' + encodeURIComponent(id), { headers: token ? { 'Authorization': 'Bearer ' + token } : {} });
+      if (!r.ok) continue;
+      const b = await r.blob();
+      const u = URL.createObjectURL(b);
+      blobUrlCache.set(id, u);
+      img.src = u;
+      img.onclick = () => window.open(u, '_blank');
+    } catch (_) {}
+  }
+}
 
 function hdrs() {
   const h = { 'Content-Type': 'application/json' };
@@ -228,8 +323,11 @@ async function submitNew() {
   const target = document.getElementById('newTarget').value;
   const model = document.getElementById('newModel').value;
   const text = document.getElementById('newPrompt').value.trim();
-  if (!text) return;
-  const r = await api('/api/new', { method: 'POST', body: JSON.stringify({ target, model, text }) });
+  if (!text && !pendingNewAtts.length) return;
+  const attachments = pendingNewAtts.slice();
+  pendingNewAtts = [];
+  renderPendingAtts();
+  const r = await api('/api/new', { method: 'POST', body: JSON.stringify({ target, model, text, attachments }) });
   document.getElementById('newModal').classList.add('hidden');
   document.getElementById('newPrompt').value = '';
   await loadThreads();
@@ -268,10 +366,19 @@ async function poll() {
       const txt = p.text || p.message || p.summary || p.status || '';
       const think = p.thinking ? `<details><summary>thinking</summary>${esc(p.thinking)}</details>` : '';
       const tools = Array.isArray(p.tools) && p.tools.length ? `<details><summary>${p.tools.length} tool(s)</summary>${esc(p.tools.join('\n'))}</details>` : '';
+      const attsArr = Array.isArray(p.harborAttachments) ? p.harborAttachments : [];
+      const attsHtml = attsArr.length ? `<div class="ev-atts">${attsArr.map(a => {
+        const isImg = String(a.mimeType || '').toLowerCase().startsWith('image/');
+        if (isImg && a.id) {
+          return `<div><img class="ev-att-img" data-att-id="${esc(a.id)}" alt="${esc(a.name)}"><div style="font-size:10px;color:var(--dim)">🖼 ${esc(a.name)}</div></div>`;
+        }
+        return `<span class="att-chip">📄 ${esc(a.name)}${a.sizeLabel ? ' · ' + esc(a.sizeLabel) : ''}</span>`;
+      }).join('')}</div>` : '';
       const div = document.createElement('div');
       div.className = 'ev ' + role;
-      div.innerHTML = `<div class="meta">${esc((ev.at || '').slice(11, 19))} · ${esc(ev.type)}${p.streaming ? ' · streaming…' : ''}</div><div class="txt">${esc(txt)}</div>${think}${tools}`;
+      div.innerHTML = `<div class="meta">${esc((ev.at || '').slice(11, 19))} · ${esc(ev.type)}${p.streaming ? ' · streaming…' : ''}</div>${attsHtml}<div class="txt">${esc(txt)}</div>${think}${tools}`;
       log.appendChild(div);
+      if (attsArr.length) hydrateUploadImages(div);
       log.scrollTop = log.scrollHeight;
     }
   } catch (e) {
@@ -283,9 +390,12 @@ async function poll() {
 async function sendMsg() {
   const box = document.getElementById('draft');
   const text = box.value.trim();
-  if (!text || !curThread) return;
+  if ((!text && !pendingChatAtts.length) || !curThread) return;
+  const attachments = pendingChatAtts.slice();
   box.value = '';
-  await api('/api/send', { method: 'POST', body: JSON.stringify({ thread: curThread, text }) });
+  pendingChatAtts = [];
+  renderPendingAtts();
+  await api('/api/send', { method: 'POST', body: JSON.stringify({ thread: curThread, text, attachments }) });
   setTimeout(poll, 400);
 }
 

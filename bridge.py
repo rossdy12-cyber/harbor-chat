@@ -38,6 +38,8 @@ DB = os.path.join(USERDATA, "statev2.sqlite")
 RUNTIME = os.path.join(USERDATA, "server-runtime.json")
 
 AGY_BRAIN = os.path.join(HOME, ".gemini", "antigravity", "brain")
+HARBOR_UPLOADS_DIR = os.path.join(HOME, ".gemini", "antigravity", "scratch", "harbor_uploads")
+os.makedirs(HARBOR_UPLOADS_DIR, exist_ok=True)
 AGY_LANG_SERVER = os.path.join(
     os.environ.get("LOCALAPPDATA", os.path.join(HOME, "AppData", "Local")),
     "Programs", "antigravity", "resources", "bin",
@@ -298,6 +300,89 @@ _AGY_MSG_RE = re.compile(
     re.DOTALL,
 )
 _UUID_RE = re.compile(r"\b([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b", re.IGNORECASE)
+_HARBOR_ATT_RE = re.compile(
+    r"\[Harbor Attachment:\s*([^|\]]+?)\s*\(([^,)]+),\s*([^)]+)\)\s*\|\s*id=([A-Za-z0-9_-]+)\s*\|\s*path=[^\]]+\]"
+)
+
+
+def _extract_harbor_attachments(text: str) -> tuple[str, list[dict]]:
+    if not text or "[Harbor Attachment:" not in text:
+        return text, []
+    atts: list[dict] = []
+    for m in _HARBOR_ATT_RE.finditer(text):
+        atts.append({
+            "name": m.group(1).strip(),
+            "mimeType": m.group(2).strip(),
+            "sizeLabel": m.group(3).strip(),
+            "id": m.group(4).strip(),
+        })
+    cleaned = _HARBOR_ATT_RE.sub("", text).strip()
+    return cleaned, atts
+
+
+def _save_incoming_attachments(raw_atts: list | None, conv_id: str = "") -> tuple[str, list[dict]]:
+    if not raw_atts or not isinstance(raw_atts, list):
+        return "", []
+    lines: list[str] = []
+    saved_meta: list[dict] = []
+    for item in raw_atts[:8]:
+        if not isinstance(item, dict):
+            continue
+        b64 = str(item.get("dataBase64") or "").strip()
+        if not b64:
+            continue
+        try:
+            raw_bytes = base64.b64decode(b64)
+        except Exception:
+            continue
+        orig_name = os.path.basename(str(item.get("name") or "attachment.bin")).strip()
+        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", orig_name)[:80] or "attachment.bin"
+        mime = str(item.get("mimeType") or "application/octet-stream").strip()
+        att_id = re.sub(r"[^A-Za-z0-9_-]", "", str(item.get("id") or ""))[:40] or uuid.uuid4().hex[:16]
+
+        global_path = os.path.join(HARBOR_UPLOADS_DIR, f"{att_id}__{safe_name}")
+        with open(global_path, "wb") as f:
+            f.write(raw_bytes)
+        with open(global_path + ".meta.json", "w", encoding="utf-8") as mf:
+            json.dump({"id": att_id, "name": orig_name, "mimeType": mime, "size": len(raw_bytes)}, mf)
+
+        target_path = global_path
+        if conv_id and _UUID_RE.fullmatch(conv_id):
+            conv_up_dir = os.path.join(AGY_BRAIN, conv_id, ".harbor_uploads")
+            try:
+                os.makedirs(conv_up_dir, exist_ok=True)
+                target_path = os.path.join(conv_up_dir, f"{att_id}__{safe_name}")
+                with open(target_path, "wb") as cf:
+                    cf.write(raw_bytes)
+            except Exception:
+                target_path = global_path
+
+        posix_path = target_path.replace("\\", "/")
+        kb = max(1, len(raw_bytes) // 1024)
+        lines.append(
+            f"[Harbor Attachment: {orig_name} ({mime}, {kb} KB) | id={att_id} | path={posix_path} — use read_file to view/inspect this attached file]"
+        )
+        saved_meta.append({"id": att_id, "name": orig_name, "mimeType": mime, "path": posix_path})
+    return ("\n".join(lines), saved_meta)
+
+
+def _find_upload_file(att_id: str) -> tuple[str | None, str]:
+    clean_id = re.sub(r"[^A-Za-z0-9_-]", "", att_id)[:40]
+    if not clean_id or not os.path.isdir(HARBOR_UPLOADS_DIR):
+        return None, "application/octet-stream"
+    prefix = clean_id + "__"
+    for fn in os.listdir(HARBOR_UPLOADS_DIR):
+        if fn.startswith(prefix) and not fn.endswith(".meta.json"):
+            full = os.path.join(HARBOR_UPLOADS_DIR, fn)
+            mime = "application/octet-stream"
+            meta_p = full + ".meta.json"
+            if os.path.isfile(meta_p):
+                try:
+                    mime = json.load(open(meta_p, "r", encoding="utf-8")).get("mimeType") or mime
+                except Exception:
+                    pass
+            return full, mime
+    return None, "application/octet-stream"
 
 
 def _clean_agy_user_text(raw: str) -> str:
@@ -485,7 +570,11 @@ def _parse_agy_step_line(line: str, after: int, kinds: str) -> tuple[int, dict |
             if kinds == "all":
                 return seq, {"seq": seq, "type": "system.wakeup", "at": at, "payload": {"status": "wakeup"}}
             return seq, None
-        return seq, {"seq": seq, "type": "user.prompt", "at": at, "payload": {"role": "user", "text": clean[:4000]}}
+        disp_text, atts = _extract_harbor_attachments(clean)
+        pl: dict = {"role": "user", "text": disp_text[:4000]}
+        if atts:
+            pl["harborAttachments"] = atts
+        return seq, {"seq": seq, "type": "user.prompt", "at": at, "payload": pl}
 
     if stype == "PLANNER_RESPONSE":
         content = str(obj.get("content") or "").strip()
@@ -776,6 +865,11 @@ def slim(obj):
         if k in obj and obj[k] not in (None, "", [], {}):
             v = obj[k]
             out[k] = v[:4000] if (k == "text" and isinstance(v, str)) else (v[:400] if isinstance(v, str) else v)
+    if "text" in out and isinstance(out["text"], str) and "[Harbor Attachment:" in out["text"]:
+        disp, atts = _extract_harbor_attachments(out["text"])
+        out["text"] = disp
+        if atts:
+            out["harborAttachments"] = atts
     if not out:
         out = {k: v for k, v in list(obj.items())[:4] if not isinstance(v, (dict, list))}
     return out
@@ -969,7 +1063,7 @@ class WsClient:
             pass
 
 
-def dispatch(thread_id: str, text: str, mode: str = "start_immediately") -> dict:
+def dispatch(thread_id: str, text: str, mode: str = "start_immediately", attachments: list | None = None) -> dict:
     src_id, engine, tid = parse_thread_ref(thread_id)
     if src_id != "local":
         src = next((x for x in sources() if x["id"] == src_id), None)
@@ -983,17 +1077,22 @@ def dispatch(thread_id: str, text: str, mode: str = "start_immediately") -> dict
             remote_tid = f"{engine}:{tid}" if engine == "agy" else tid
             req = urllib.request.Request(
                 src["url"] + "/api/send",
-                data=json.dumps({"thread": remote_tid, "text": text, "mode": mode}).encode(),
+                data=json.dumps({"thread": remote_tid, "text": text, "mode": mode, "attachments": attachments or []}).encode(),
                 headers=hdrs,
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=25) as r:
+            with urllib.request.urlopen(req, timeout=45) as r:
                 return json.loads(r.read() or b"{}")
         except Exception as e:
             return {"ok": False, "errors": [f"{src['name']} unreachable: {e}"]}
 
+    att_block, _ = _save_incoming_attachments(attachments, conv_id=tid if engine == "agy" else "")
+    full_text = (text.strip() + ("\n\n" + att_block if att_block else "")).strip()
+    if not full_text:
+        return {"ok": False, "errors": ["Empty message"]}
+
     if engine == "agy":
-        return agy_send(tid, text)
+        return agy_send(tid, full_text)
 
     try:
         opener = ensure_session()
@@ -1007,7 +1106,7 @@ def dispatch(thread_id: str, text: str, mode: str = "start_immediately") -> dict
                 "messageId": str(uuid.uuid4()),
                 "createdBy": "user",
                 "creationSource": "mobile",
-                "text": text,
+                "text": full_text,
                 "attachments": [],
                 "dispatchMode": {"type": mode},
             })
@@ -1124,6 +1223,20 @@ class Handler(BaseHTTPRequestHandler):
                 after = int(q.get("after", ["0"])[0])
                 kinds = q.get("kinds", ["msg"])[0]
                 self._json({"thread": tid, "events": events(tid, after, kinds=kinds)})
+            elif u.path.startswith("/api/uploads/"):
+                att_id = unquote(u.path[len("/api/uploads/"):].strip("/"))
+                fpath, mime = _find_upload_file(att_id)
+                if not fpath:
+                    self._json({"error": "upload not found"}, 404)
+                    return
+                raw = open(fpath, "rb").read()
+                self.send_response(200)
+                self.send_header("Content-Type", mime)
+                self.send_header("Cache-Control", "private, max-age=86400")
+                self.send_header("Connection", "close")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
             elif u.path == "/api/sources":
                 seen = []
                 for src in sources():
@@ -1149,7 +1262,12 @@ class Handler(BaseHTTPRequestHandler):
             body = {}
         try:
             if u.path == "/api/send":
-                self._json(dispatch(body["thread"], body["text"], body.get("mode", "start_immediately")))
+                self._json(dispatch(
+                    body.get("thread", ""),
+                    body.get("text", ""),
+                    body.get("mode", "start_immediately"),
+                    attachments=body.get("attachments"),
+                ))
             elif u.path == "/api/compact":
                 _, engine, _ = parse_thread_ref(body["thread"])
                 if engine == "agy":
@@ -1158,12 +1276,14 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(dispatch(body["thread"], body.get("text") or "compact"))
             elif u.path == "/api/new":
                 engine = (body.get("engine") or "antigravity").lower()
-                text = (body.get("text") or "").strip()
+                raw_text = (body.get("text") or "").strip()
+                att_block, _ = _save_incoming_attachments(body.get("attachments"))
+                text = (raw_text + ("\n\n" + att_block if att_block else "")).strip()
                 if not text:
                     self._json({"ok": False, "errors": ["empty prompt"]}, 400)
                     return
                 if engine in ("antigravity", "agy"):
-                    self._json(agy_new_conversation(text, model=body.get("model") or "pro", title=body.get("title") or ""))
+                    self._json(agy_new_conversation(text, model=body.get("model") or "pro", title=body.get("title") or raw_text[:60]))
                 else:
                     self._json({"ok": False, "errors": ["Use TrueNAS DeepAI or an existing Desktop DeepAI thread"]}, 400)
             else:
